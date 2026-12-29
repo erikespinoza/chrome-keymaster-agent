@@ -29,6 +29,14 @@
   - Added defensive `port.sender` and `sender.id` validation in message/connection listeners.
   - Updated `README.md` to document current security posture and `externally_connectable` trust boundary.
 
+- **Follow-Up Hardening (`background.js`, `popup.js`, `README.md`)**:
+  - Generated Ed25519 key pair directly with `extractable: false` (eliminating temporary JWK export in JS heap memory).
+  - Tightened `isAllowedExternalSender()` origin check to exact match (`sender.origin === "chrome-untrusted://terminal"`).
+  - Scoped `declarativeNetRequest` rules (`id: 1..4`) to specific Keymaster endpoints (`/api/v0/login`, `/api/v0/TOTPAuth`, `/certgen/*`, `/webauthn/*`).
+  - Required `httpOnly: true` alongside `secure: true` on `auth_cookie` during Webauth.
+  - Added WebAuthn `rpId` domain/parent-domain check against the Keymaster hostname in `doWebAuthn()`.
+  - Removed automatic WebAuthn→TOTP fallback on error; keeps the manual **Use Authenticator Code** button visible instead.
+
 ## 1.0.0
 
 - Initial release with Keymaster SSH Agent, password/TOTP/U2F/WebAuthn login, and Webauth for CLI flow.

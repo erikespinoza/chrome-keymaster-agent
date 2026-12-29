@@ -443,6 +443,14 @@ async function doWebAuthn(server) {
     throw new Error("Invalid WebAuthn challenge received from server.");
   }
 
+  if (originalOptions.rpId) {
+    const serverHost = new URL(server).hostname.toLowerCase();
+    const rpId = String(originalOptions.rpId).toLowerCase();
+    if (serverHost !== rpId && !serverHost.endsWith("." + rpId)) {
+      throw new Error(`WebAuthn rpId (${originalOptions.rpId}) does not match server host (${serverHost}).`);
+    }
+  }
+
   const parsedOptions = {
     challenge: base64UrlToBuffer(originalOptions.challenge),
     rpId: originalOptions.rpId,
@@ -537,7 +545,7 @@ async function runWebAuthnFlow() {
         availableBackends.includes("SymantecVIP") ||
         availableBackends.includes("Okta2FA");
       if (hasOtp) {
-        setToMfaState();
+        switchToTotpBtn.style.display = "block";
       } else {
         resetFormToLoginState();
       }

@@ -301,33 +301,13 @@ async function getOrCreateKeyPair() {
   }
 
   debugLog("Generating new non-extractable Ed25519 key pair...");
-  // Generate key pair with extractable: false so private key material cannot be exported.
-  // Public key raw bytes can be exported only if extractable, so create private key non-extractable
-  // by importing/storing directly via IndexedDB structured clone.
-  const privateKeyPair = await crypto.subtle.generateKey(
-    { name: "Ed25519" },
-    true,
-    ["sign", "verify"]
-  );
-  const publicKey = privateKeyPair.publicKey;
-  const privateJwk = await crypto.subtle.exportKey("jwk", privateKeyPair.privateKey);
-  const nonExtractablePrivateKey = await crypto.subtle.importKey(
-    "jwk",
-    privateJwk,
+  // Asymmetric generateKey with extractable: false keeps privateKey non-extractable
+  // from creation while publicKey remains exportable per the W3C Web Crypto spec.
+  const keyPair = await crypto.subtle.generateKey(
     { name: "Ed25519" },
     false,
-    ["sign"]
+    ["sign", "verify"]
   );
-
-  // Best-effort clear of temporary JWK properties from memory
-  for (const key of Object.keys(privateJwk)) {
-    delete privateJwk[key];
-  }
-
-  const keyPair = {
-    privateKey: nonExtractablePrivateKey,
-    publicKey
-  };
 
   // Clear any old certificate matching the old/non-existent keys
   await chrome.storage.local.remove(["certText", "validAfter", "validBefore", "authenticated", "lastUpdated"]);
@@ -561,7 +541,7 @@ function isAllowedExternalSender(sender) {
   if (sender.id && ALLOWED_EXTERNAL_IDS.has(sender.id)) {
     return true;
   }
-  if (sender.origin && sender.origin.startsWith("chrome-untrusted://terminal")) {
+  if (sender.origin === "chrome-untrusted://terminal") {
     return true;
   }
   if (sender.url && sender.url.startsWith("chrome-untrusted://terminal/")) {
@@ -604,10 +584,12 @@ chrome.runtime.onConnectExternal.addListener((port) => {
 
 // --- Scoped CSRF Bypass Rules (declarativeNetRequest) ---
 
+const NET_RULE_IDS = [1, 2, 3, 4];
+
 async function clearNetRules() {
   try {
     await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: [1]
+      removeRuleIds: NET_RULE_IDS
     });
   } catch (err) {
     console.error("Failed to clear declarativeNetRequest rules:", err.message);
@@ -620,41 +602,47 @@ async function registerNetRules(serverUrl) {
     return;
   }
 
+  let normalized;
   let parsed;
   try {
-    const normalized = normalizeServerUrl(serverUrl);
+    normalized = normalizeServerUrl(serverUrl);
     parsed = new URL(normalized);
   } catch {
     await clearNetRules();
     return;
   }
 
-  const rules = [
-    {
-      id: 1,
-      priority: 1,
-      action: {
-        type: "modifyHeaders",
-        requestHeaders: [
-          { header: "origin", operation: "remove" },
-          { header: "referer", operation: "remove" }
-        ]
-      },
-      condition: {
-        initiatorDomains: [chrome.runtime.id],
-        requestDomains: [parsed.hostname],
-        urlFilter: `${parsed.origin}/*`,
-        resourceTypes: ["xmlhttprequest"]
-      }
-    }
+  const urlFilters = [
+    `${normalized}/api/v0/login`,
+    `${normalized}/api/v0/TOTPAuth`,
+    `${normalized}/certgen/*`,
+    `${normalized}/webauthn/*`
   ];
+
+  const rules = urlFilters.map((urlFilter, idx) => ({
+    id: NET_RULE_IDS[idx],
+    priority: 1,
+    action: {
+      type: "modifyHeaders",
+      requestHeaders: [
+        { header: "origin", operation: "remove" },
+        { header: "referer", operation: "remove" }
+      ]
+    },
+    condition: {
+      initiatorDomains: [chrome.runtime.id],
+      requestDomains: [parsed.hostname],
+      urlFilter,
+      resourceTypes: ["xmlhttprequest"]
+    }
+  }));
 
   try {
     await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: [1],
+      removeRuleIds: NET_RULE_IDS,
       addRules: rules
     });
-    debugLog("Registered scoped declarativeNetRequest rule for configured Keymaster host");
+    debugLog("Registered path-scoped declarativeNetRequest rules for configured Keymaster host");
   } catch (err) {
     console.error("Failed to register declarativeNetRequest rules:", err.message);
   }
@@ -759,7 +747,7 @@ chrome.cookies.onChanged.addListener(async (changeInfo) => {
   if (changeInfo.cookie.name !== "auth_cookie" || changeInfo.removed) {
     return;
   }
-  if (!changeInfo.cookie.secure) {
+  if (!changeInfo.cookie.secure || !changeInfo.cookie.httpOnly) {
     return;
   }
 
@@ -888,9 +876,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         await chrome.storage.local.set({ server, username });
         await registerNetRules(server);
 
-        // 1. Check if a valid secure auth_cookie already exists
+        // 1. Check if a valid secure HttpOnly auth_cookie already exists
         const existingCookie = await chrome.cookies.get({ url: server, name: "auth_cookie" });
-        if (existingCookie && existingCookie.value && existingCookie.secure) {
+        if (existingCookie && existingCookie.value && existingCookie.secure && existingCookie.httpOnly) {
           try {
             const certResult = await requestCertificate(server, username);
             sendResponse({ success: true, pending: false, validBefore: certResult.validBefore });

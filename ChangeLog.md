@@ -1,0 +1,34 @@
+# ChangeLog
+
+## Unreleased — Security Hardening
+
+- **Permissions (`manifest.json`, `popup.js`, `background.js`)**:
+  - Replaced `host_permissions: ["<all_urls>"]` with `optional_host_permissions: ["https://*/*"]` and added runtime `chrome.permissions.request()` checks in user-gesture handlers.
+  - Removed unused `notifications` permission.
+- **Transport & URL Validation (`popup.js`, `background.js`)**:
+  - Enforced `https://` Keymaster server URLs via `normalizeServerUrl()` and constructed all API URLs using `new URL()`.
+  - Encoded `username` with `encodeURIComponent()` and rejected invalid path/control characters.
+- **Scoped `declarativeNetRequest` Rule (`background.js`)**:
+  - Scoped `Origin`/`Referer` header-removal rule `id: 1` strictly to the configured Keymaster server hostname and origin using `requestDomains` and `urlFilter`.
+  - Cleared the rule automatically on logout or invalid configuration.
+- **Key Storage (`background.js`)**:
+  - Migrated Ed25519 key storage from plaintext extractable JWK in `chrome.storage.local` to non-extractable `CryptoKey` objects persisted in IndexedDB (`keymaster-agent-db`).
+  - Added automatic purging of legacy `privateKeyJwk` / `publicKeyJwk` entries.
+- **Certificate Validation (`background.js`)**:
+  - Upgraded `SSHBuffer.readUint64()` to `BigInt` to prevent precision loss.
+  - Verified `ssh-ed25519-cert-v01@openssh.com` format, `SSH2_CERT_TYPE_USER` (`1`), embedded public key match against local key pair, and both `validAfter` and `validBefore` bounds.
+- **Webauth Reliability & Cookie Scoping (`background.js`, `popup.js`)**:
+  - Tightened `auth_cookie` matching to require `secure: true` and exact host or parent-domain match only (removed arbitrary subdomain matching).
+  - Moved pending Webauth state from in-memory variable to `chrome.storage.session` and replaced `setTimeout` with `chrome.alarms`.
+  - Added `WEBAUTH_COMPLETE` / `WEBAUTH_ERROR` runtime broadcast messages to update the popup cleanly across service worker restarts.
+- **Logout Cleanup (`background.js`)**:
+  - Updated `LOGOUT` to remove certificate metadata, delete the stored Ed25519 key pair from IndexedDB, remove `auth_cookie`, clear pending Webauth state, and clear the scoped `declarativeNetRequest` rule.
+- **Privacy & Hygiene (`popup.html`, `background.js`, `popup.js`, `README.md`)**:
+  - Removed external Google Fonts stylesheet request from `popup.html`.
+  - Removed verbose logging of auth responses, cookie domains, and WebAuthn challenges; gated optional diagnostics behind `DEBUG = false`.
+  - Added defensive `port.sender` and `sender.id` validation in message/connection listeners.
+  - Updated `README.md` to document current security posture and `externally_connectable` trust boundary.
+
+## 1.0.0
+
+- Initial release with Keymaster SSH Agent, password/TOTP/U2F/WebAuthn login, and Webauth for CLI flow.

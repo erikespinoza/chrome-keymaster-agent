@@ -24,11 +24,10 @@
     "storage",
     "alarms",
     "cookies",
-    "notifications",
     "declarativeNetRequest"
   ],
-  "host_permissions": [
-    "<all_urls>"
+  "optional_host_permissions": [
+    "https://*/*"
   ],
   "externally_connectable": {
     "ids": [

@@ -23,7 +23,7 @@ This is a Chrome extension that operates as a standalone **SSH Agent**. It integ
 - **Premium Glassmorphism Dashboard**:
   - Features an obsidian dark mode UI with soft glows, pulsing security key prompt animations, and responsive input transitions.
   - Visual circular progress ring and ticking countdown timer indicating remaining certificate validity (based on a default 16-hour duration).
-- **CSRF Bypass Rules**: Automatically bypasses Keymaster server-side CSRF validation by registering a `declarativeNetRequest` header rule that strips `Origin` and `Referer` headers from cross-origin fetch requests initiated by the extension.
+- **Scoped CSRF Bypass Rules**: Dynamically registers a `declarativeNetRequest` header rule scoped strictly to the configured HTTPS Keymaster server origin to strip `Origin` and `Referer` headers from extension-initiated fetch requests. Removed automatically on disconnect.
 - **Frictionless Renewal**: A **"Renew Certificate"** action that requests a new certificate in 1 second by reusing the active session cookies stored in the browser.
 
 ---
@@ -59,6 +59,11 @@ To route authentication requests from the **Secure Shell** extension to this age
 
 ## 🔒 Security Considerations
 
-- **Private Key Isolation**: Private keys are generated on-device, stored in Chrome's sandboxed local storage, and never transmitted over the network or exposed via the agent protocol.
-- **Agent Signing Only**: The extension strictly processes signatures using the private key and refuses any key exports or modifications from external ports.
-- **Short-Lived Certs**: Keymaster certificates expire automatically (typically in 16 hours), after which the agent will deny sign requests and the extension icon will display an `x` until renewed.
+- **Least-Privilege Host Permissions**: Uses `optional_host_permissions: ["https://*/*"]` instead of `<all_urls>`. Chrome prompts once for host permission on the specific Keymaster server origin you configure.
+- **HTTPS-Only Enforcement**: Server URLs must use `https://` without embedded credentials, query parameters, or fragments. Plain `http://` servers are rejected.
+- **Private Key Isolation**: Ed25519 private keys are generated on-device, stored as non-extractable `CryptoKey` objects in IndexedDB (not plaintext JWK in `chrome.storage.local`), and never transmitted over the network or exposed via the agent protocol.
+- **Certificate Validation**: Issued certificates are checked for OpenSSH Ed25519 user certificate type (`SSH2_CERT_TYPE_USER = 1`), matching embedded public key, and both `validAfter` and `validBefore` bounds using `BigInt` timestamps.
+- **Webauth Cookie Scoping**: The Webauth listener requires `Secure` cookies matching the configured server host or its parent domain (arbitrary subdomains are ignored). Pending Webauth state is stored in `chrome.storage.session` with a `chrome.alarms` timeout to survive MV3 service worker restarts.
+- **Full Disconnect Cleanup**: Clicking **Disconnect** clears the certificate metadata, deletes the Ed25519 key pair from IndexedDB, removes the Keymaster `auth_cookie`, and clears the scoped `declarativeNetRequest` rule.
+- **Zero External UI Requests**: The popup uses local system fonts and makes no third-party requests (e.g., no external Google Fonts).
+- **Agent Signing Trust Boundary**: The extension exposes `SSH_AGENTC_REQUEST_IDENTITIES` and `SSH_AGENTC_SIGN_REQUEST` only (no key export or modification) to the allowlisted `externally_connectable` senders in `manifest.json` (`chrome-untrusted://terminal/*` and the 6 official Chrome Secure Shell / Crosh / Terminal extension IDs). Signing requests from those senders are processed seamlessly without per-request prompts.

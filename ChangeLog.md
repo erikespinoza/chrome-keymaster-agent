@@ -42,6 +42,7 @@
   - Renamed IndexedDB database (`DB_NAME`) from `keymaster-agent-db` to `chrome-keymaster-agent-db` (existing local key pairs will be regenerated on next login).
   - Updated default SSH public key and certificate comment strings from `keymaster-agent` to `chrome-keymaster-agent`.
   - Converted `img/icon16.png`, `img/icon48.png`, and `img/icon128.png` from JPEG-encoded files to true PNG format for Chrome Web Store compatibility.
+  - Converted `img/icon512.png` from JPEG-encoded `1024×1024` to true PNG `512×512` (metadata stripped).
 
 ## 1.0.0
 

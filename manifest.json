@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Keymaster SSH Agent",
+  "name": "Keymaster Agent",
   "version": "1.0.0",
   "description": "Chrome SSH Agent for Keymaster short-lived certificates, with real-time countdown.",
   "icons": {
@@ -13,7 +13,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Keymaster SSH Agent",
+    "default_title": "Keymaster Agent",
     "default_icon": {
       "16": "img/icon16.png",
       "48": "img/icon48.png",

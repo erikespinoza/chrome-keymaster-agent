@@ -1,4 +1,4 @@
-// Keymaster SSH Agent - Background Service Worker
+// Keymaster Agent - Background Service Worker
 
 const DEBUG = false;
 
@@ -20,7 +20,7 @@ const ALLOWED_EXTERNAL_IDS = new Set([
   "hmgggebkhjjkiimkjlknpdgapncghehh"
 ]);
 
-const DB_NAME = "keymaster-agent-db";
+const DB_NAME = "chrome-keymaster-agent-db";
 const DB_VERSION = 1;
 const KEY_STORE_NAME = "keys";
 const KEY_RECORD_ID = "ed25519";
@@ -317,7 +317,7 @@ async function getOrCreateKeyPair() {
   return keyPair;
 }
 
-async function getSshPublicKeyString(publicKey, comment = "keymaster-agent") {
+async function getSshPublicKeyString(publicKey, comment = "chrome-keymaster-agent") {
   const rawKey = await crypto.subtle.exportKey("raw", publicKey);
   const keyBytes = new Uint8Array(rawKey);
   const typeBytes = new TextEncoder().encode("ssh-ed25519");
@@ -341,7 +341,7 @@ async function parseAndValidateCertificate(certText, expectedPublicKey = null) {
   }
 
   const certBytes = base64ToBytes(parts[1]);
-  const comment = parts[2] || "keymaster-agent";
+  const comment = parts[2] || "chrome-keymaster-agent";
   const buf = new SSHBuffer(certBytes);
 
   const wireType = new TextDecoder().decode(buf.readString());
@@ -1074,12 +1074,12 @@ async function initializeWorker() {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  debugLog("Keymaster SSH Agent Extension Installed");
+  debugLog("Keymaster Agent Extension Installed");
   initializeWorker().catch((err) => console.error("Init error:", err.message));
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  debugLog("Keymaster SSH Agent Extension Started");
+  debugLog("Keymaster Agent Extension Started");
   initializeWorker().catch((err) => console.error("Startup error:", err.message));
 });
 

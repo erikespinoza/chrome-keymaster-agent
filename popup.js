@@ -1,4 +1,4 @@
-// Keymaster SSH Agent - Popup Logic
+// Keymaster Agent - Popup Logic
 
 const DEBUG = false;
 

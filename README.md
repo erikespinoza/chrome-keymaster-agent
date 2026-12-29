@@ -1,4 +1,4 @@
-# Keymaster SSH Agent — Google Chrome™ Extension
+# Keymaster Agent — Google Chrome™ Extension
 
 Do you use [Keymaster](https://github.com/Cloud-Foundations/keymaster) for short-lived ssh certificates?
 Do you want to use [Chrome](https://www.google.com/chrome/) with [hterm](https://chromewebstore.google.com/detail/secure-shell/iodihamcpbpeioajjeobimgagajmlibd) and short-lived ssh certificates?
@@ -36,7 +36,7 @@ This is a Chrome extension that operates as a standalone **SSH Agent**. It integ
 3.  Click the **Load unpacked** button in the top-left corner.
 4.  Select the extension directory:
     `chrome-keymaster-agent`
-5.  Pin the **Keymaster SSH Agent** to your Chrome toolbar.
+5.  Pin **Keymaster Agent** to your Chrome toolbar.
 
 ### 2. Authenticate
 1.  Click the extension icon in your toolbar.
@@ -48,7 +48,7 @@ This is a Chrome extension that operates as a standalone **SSH Agent**. It integ
 ### 3. Configure Secure Shell (hterm)
 To route authentication requests from the **Secure Shell** extension to this agent:
 1.  Open the connection profile settings in **Secure Shell**.
-2.  Copy your Keymaster SSH Agent's extension **ID** from `chrome://extensions/` (a 32-character string like `oalgkcnfjnajfhgimadimbjhmpaeohhln`).
+2.  Copy your **Keymaster Agent** extension **ID** from `chrome://extensions/` (a 32-character string like `oalgkcnfjnajfhgimadimbjhmpaeohhln`).
 3.  Add the following argument to the **SSH Arguments** (or **SSH Relay Server Options**) field:
     ```bash
     --ssh-agent=<EXTENSION_ID>

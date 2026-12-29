@@ -37,6 +37,12 @@
   - Added WebAuthn `rpId` domain/parent-domain check against the Keymaster hostname in `doWebAuthn()`.
   - Removed automatic WebAuthn→TOTP fallback on error; keeps the manual **Use Authenticator Code** button visible instead.
 
+- **Branding & Assets (`manifest.json`, `popup.html`, `background.js`, `popup.js`, `popup.css`, `README.md`, `img/`)**:
+  - Renamed extension display name, popup title/header, comments, and docs from `Keymaster SSH Agent` to `Keymaster Agent`.
+  - Renamed IndexedDB database (`DB_NAME`) from `keymaster-agent-db` to `chrome-keymaster-agent-db` (existing local key pairs will be regenerated on next login).
+  - Updated default SSH public key and certificate comment strings from `keymaster-agent` to `chrome-keymaster-agent`.
+  - Converted `img/icon16.png`, `img/icon48.png`, and `img/icon128.png` from JPEG-encoded files to true PNG format for Chrome Web Store compatibility.
+
 ## 1.0.0
 
 - Initial release with Keymaster SSH Agent, password/TOTP/U2F/WebAuthn login, and Webauth for CLI flow.

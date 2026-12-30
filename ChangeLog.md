@@ -44,6 +44,15 @@
   - Converted `img/icon16.png`, `img/icon48.png`, and `img/icon128.png` from JPEG-encoded files to true PNG format for Chrome Web Store compatibility.
   - Converted `img/icon512.png` from JPEG-encoded `1024×1024` to true PNG `512×512` (metadata stripped).
 
+- **Bug Fixes & Cleanup (`background.js`, `popup.js`)**:
+  - Fixed Webauth closing the login tab after password entry before 2FA/YubiKey completed: `requestCertificate()` now runs before clearing pending state or closing the tab, `401`/`403` responses are ignored while 2FA is in progress, and an in-flight guard prevents concurrent cookie-change races.
+  - Added `chrome.tabs.onRemoved` listener to clear pending Webauth state and notify the popup if the user closes the login tab manually.
+  - Added trailing `|` end anchors to `declarativeNetRequest` `urlFilter` rules for `/api/v0/login|` and `/api/v0/TOTPAuth|`.
+  - Truncated failed HTTP error bodies to 200 characters before surfacing to the popup UI.
+  - Removed unused `CONFIGURE_SERVER` message handler in `background.js` and dead `GET_STATUS` call on countdown expiry in `popup.js`.
+  - Cleared `passwordInput.value` on successful password-only login transition.
+  - Opened permission requests and direct WebAuthn/YubiKey flows in a standalone popup window (`popup.html?window=1`) so the toolbar popup does not auto-close on focus loss.
+
 ## 1.0.0
 
 - Initial release with Keymaster SSH Agent, password/TOTP/U2F/WebAuthn login, and Webauth for CLI flow.

@@ -613,8 +613,8 @@ async function registerNetRules(serverUrl) {
   }
 
   const urlFilters = [
-    `${normalized}/api/v0/login`,
-    `${normalized}/api/v0/TOTPAuth`,
+    `${normalized}/api/v0/login|`,
+    `${normalized}/api/v0/TOTPAuth|`,
     `${normalized}/certgen/*`,
     `${normalized}/webauthn/*`
   ];
@@ -702,8 +702,11 @@ async function requestCertificate(rawServer, rawUsername) {
   });
 
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Certificate request failed: ${response.status} ${response.statusText}. ${errorText}`);
+    const rawErrorText = await response.text();
+    const errorText = rawErrorText.length > 200 ? `${rawErrorText.slice(0, 200)}…` : rawErrorText;
+    const err = new Error(`Certificate request failed: ${response.status} ${response.statusText}. ${errorText}`);
+    err.status = response.status;
+    throw err;
   }
 
   const certText = await response.text();
@@ -743,11 +746,30 @@ function broadcastWebauthEvent(message) {
   });
 }
 
+let webauthCertInFlight = false;
+
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  const sessionData = await chrome.storage.session.get([PENDING_WEBAUTH_KEY]);
+  const pending = sessionData[PENDING_WEBAUTH_KEY];
+  if (pending && pending.tabId === tabId) {
+    debugLog("Webauth: Login tab closed by user");
+    await clearPendingWebauth();
+    broadcastWebauthEvent({
+      type: "WEBAUTH_ERROR",
+      success: false,
+      error: "Authentication tab was closed before completion."
+    });
+  }
+});
+
 chrome.cookies.onChanged.addListener(async (changeInfo) => {
   if (changeInfo.cookie.name !== "auth_cookie" || changeInfo.removed) {
     return;
   }
   if (!changeInfo.cookie.secure || !changeInfo.cookie.httpOnly) {
+    return;
+  }
+  if (webauthCertInFlight) {
     return;
   }
 
@@ -774,14 +796,18 @@ chrome.cookies.onChanged.addListener(async (changeInfo) => {
       return;
     }
 
-    debugLog("Webauth: Matching secure auth_cookie detected");
-    await clearPendingWebauth();
+    debugLog("Webauth: Matching secure HttpOnly auth_cookie detected; attempting certificate request");
+    webauthCertInFlight = true;
 
+    // Attempt certificate issuance BEFORE closing the tab or clearing pending state.
+    // Keymaster sets auth_cookie after factor 1 (password) and elevates it after 2FA/YubiKey.
+    const certResult = await requestCertificate(pending.server, pending.username);
+
+    await clearPendingWebauth();
     if (pending.tabId) {
       chrome.tabs.remove(pending.tabId).catch(() => {});
     }
 
-    const certResult = await requestCertificate(pending.server, pending.username);
     broadcastWebauthEvent({
       type: "WEBAUTH_COMPLETE",
       success: true,
@@ -790,6 +816,11 @@ chrome.cookies.onChanged.addListener(async (changeInfo) => {
       validBefore: certResult.validBefore
     });
   } catch (err) {
+    // 401/403 means factor 1 succeeded (cookie set) but 2FA/YubiKey is not finished yet.
+    if (err.status === 401 || err.status === 403) {
+      debugLog("Webauth: Cookie present but auth level insufficient yet; keeping tab open for 2FA");
+      return;
+    }
     console.error("Webauth cookie handler error:", err.message);
     await clearPendingWebauth();
     broadcastWebauthEvent({
@@ -797,6 +828,8 @@ chrome.cookies.onChanged.addListener(async (changeInfo) => {
       success: false,
       error: err.message
     });
+  } finally {
+    webauthCertInFlight = false;
   }
 });
 
@@ -830,19 +863,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         timeLeftMs,
         webauthPending: !!sessionData[PENDING_WEBAUTH_KEY]
       });
-    })();
-    return true;
-  }
-
-  if (request.type === "CONFIGURE_SERVER") {
-    (async () => {
-      try {
-        const server = normalizeServerUrl(request.server);
-        await registerNetRules(server);
-        sendResponse({ success: true, server });
-      } catch (err) {
-        sendResponse({ success: false, error: err.message });
-      }
     })();
     return true;
   }

@@ -59,6 +59,18 @@ let isMfaState = false;
 let u2fAborted = false;
 let availableBackends = [];
 
+const isStandaloneWindow = new URLSearchParams(window.location.search).has("window");
+
+function openStandaloneAuthWindow() {
+  chrome.windows.create({
+    url: chrome.runtime.getURL("popup.html?window=1"),
+    type: "popup",
+    width: 380,
+    height: 540
+  });
+  window.close();
+}
+
 // Ring configuration
 const RING_CIRCUMFERENCE = 477.5; // 2 * PI * r (76)
 progressRing.style.strokeDasharray = `${RING_CIRCUMFERENCE} ${RING_CIRCUMFERENCE}`;
@@ -105,6 +117,11 @@ async function ensureHostPermission(server) {
   const alreadyGranted = await chrome.permissions.contains({ origins: [originPattern] });
   if (alreadyGranted) {
     return true;
+  }
+  if (!isStandaloneWindow) {
+    chrome.storage.local.set({ server, username: usernameInput.value.trim() });
+    openStandaloneAuthWindow();
+    return false;
   }
   return await chrome.permissions.request({ origins: [originPattern] });
 }
@@ -208,7 +225,6 @@ function startCountdown(validBeforeSec) {
       progressRing.style.strokeDashoffset = RING_CIRCUMFERENCE;
       expiredIcon.classList.add("active");
       timeLabel.textContent = "Expired";
-      chrome.runtime.sendMessage({ type: "GET_STATUS" });
       return;
     }
 
@@ -513,6 +529,13 @@ async function runWebAuthnFlow() {
   }
   const username = usernameInput.value.trim();
 
+  // Toolbar popups auto-close when the native WebAuthn/YubiKey dialog steals focus.
+  if (!isStandaloneWindow) {
+    chrome.storage.local.set({ server, username });
+    openStandaloneAuthWindow();
+    return;
+  }
+
   setToU2fState();
 
   try {
@@ -615,6 +638,7 @@ loginForm.addEventListener("submit", async (e) => {
               showError("Security Keys (U2F) is required by server, but disabled in settings.");
             }
           } else {
+            passwordInput.value = "";
             metaServer.textContent = server;
             metaUsername.textContent = username;
             startCountdown(response.validBefore);

@@ -1,5 +1,33 @@
 # ChangeLog
 
+## 1.0.2
+
+- **Race Conditions & State Lifecycle (`background.js`, `popup.js`)**:
+  - Serialized all `declarativeNetRequest` mutations (`clearNetRules`, `registerNetRules`, `reconcileNetRules`) through an in-process promise queue (`netRulesQueue`).
+  - Kept `pendingMfa` alive across the entire MFA flow (TOTP and WebAuthn) with explicit `handoffPending` + `?window=1&mfa=1` gating so `BADGE_ALARM` cannot evict DNR rules mid-YubiKey tap and stale `pendingMfa` cannot hijack Permission Grant / Renew standalone windows.
+  - Added `sessionEpoch` guard in `chrome.storage.session` so concurrent `LOGOUT` cancels in-flight `getOrCreateKeyPair()` and `requestCertificate()` commits and waits for pending key generation before deleting IndexedDB keys.
+  - Replaced single-slot `queuedWebauthCookie` with a boolean `webauthRetryPending` flag that re-checks Chrome's cookie jar for the active Keymaster server so unrelated sites' `auth_cookie` events cannot overwrite a queued 2FA retry.
+  - Enforced 2-minute TTL checks on both `pendingWebauth` and `pendingMfa` outside alarm callbacks (`getActivePendingWebauth`, `getActivePendingMfa`) and cleared DNR rules on failed `LOGIN`.
+  - Disabled `switchToU2fBtn` and `mfaCancelBtn` while `SUBMIT_MFA` is in flight; tracked `renewFlashTimeout` to prevent stuck green Renew buttons on rapid clicks.
+- **Certificate, Protocol & Security Hardening (`background.js`, `popup.js`)**:
+  - Added bounded 60s clock-skew tolerance on `validAfter` only (keeping `validBefore` expiration strictly 0s) to handle Keymaster's non-backdated `ValidAfter`.
+  - Rejected OpenSSH wildcard user certificates with empty `validPrincipals`.
+  - Added explicit `Accept: text/plain` header on `POST /certgen/` and server-side `otpCode` validation in `SUBMIT_MFA`.
+  - Added `sender.id === chrome.runtime.id` validation and error clearing on `WEBAUTH_COMPLETE` in `popup.js`.
+- **UX & Navigation Fixes (`popup.html`, `popup.js`, `background.js`, `README.md`)**:
+  - Added standalone window deduplication/reuse via `standaloneWindowId` in `chrome.storage.session`.
+  - Added **Cancel** buttons on TOTP and U2F screens wired to a new `CANCEL_MFA` message handler.
+  - Routed Enter-key form submissions on Permission Gate and Webauth screens to their respective actions (and ignored submit on U2F waiting).
+  - Returned `"granted" | "handed_off" | "denied"` from `ensureHostPermission()` to avoid flashing permission errors right before toolbar popup handoff.
+  - Called `ENSURE_NET_RULES` before `doWebAuthn()` on retries/switches and kept `pendingMfa` alive across wrong-OTP retries.
+- **Additional Edge-Case Fixes (`background.js`, `popup.js`)**:
+  - Avoided spurious `reconcileNetRules()` calls in `cookies.onChanged` when no `pendingWebauth` existed (only reconciling when an expired `pendingWebauth` is cleared).
+  - Serialized `requestCertificate()` commit checks/writes and `LOGOUT` state/key cleanup through `sessionStateQueue`, and ran `reconcileNetRules()` unconditionally in `START_WEBAUTH` error handling.
+  - Sent `CANCEL_MFA` on all client-side MFA error exits (disabled U2F-only MFA, post-WebAuthn `FETCH_CERT` failure, and WebAuthn failure without OTP fallback).
+  - Tracked `lastCheckedServer` so pressing Enter during the 500ms server-input debounce refreshes capabilities instead of submitting the previous server's UI mode.
+  - Wrapped `openStandaloneAuthWindow()` inside `handleGrantPermission()` with `try/catch`.
+  - Relaxed `usernameInput.required` while the first-time Permission Gate is shown so pressing Enter in Server URL matches clicking **Grant Server Access & Continue**.
+
 ## 1.0.1
 
 - **Permissions (`manifest.json`, `popup.js`, `background.js`)**:

@@ -32,6 +32,7 @@ const grantPermissionBtn = document.getElementById("grant-permission-btn");
 const mfaContainer = document.getElementById("mfa-container");
 const otpInput = document.getElementById("otp-input");
 const switchToU2fBtn = document.getElementById("switch-to-u2f-btn");
+const mfaCancelBtn = document.getElementById("mfa-cancel-btn");
 
 // U2F elements
 const u2fContainer = document.getElementById("u2f-container");
@@ -40,6 +41,7 @@ const u2fPromptText = document.getElementById("u2f-prompt-text");
 const u2fSubText = document.getElementById("u2f-sub-text");
 const retryU2fBtn = document.getElementById("retry-u2f-btn");
 const switchToTotpBtn = document.getElementById("switch-to-totp-btn");
+const u2fCancelBtn = document.getElementById("u2f-cancel-btn");
 const u2fToggle = document.getElementById("u2f-toggle");
 
 // Webauth elements
@@ -66,9 +68,11 @@ const logoutBtn = document.getElementById("logout-btn");
 
 const PENDING_MFA_KEY = "pendingMfa";
 const PENDING_MFA_TTL_MS = 2 * 60 * 1000;
+const STANDALONE_WINDOW_ID_KEY = "standaloneWindowId";
 const DEFAULT_DURATION_MS = 16 * 3600 * 1000;
 
 let countdownInterval = null;
+let renewFlashTimeout = null;
 let currentValidAfter = 0; // Unix timestamp in seconds
 let currentValidBefore = 0; // Unix timestamp in seconds
 let isMfaState = false;
@@ -79,8 +83,11 @@ let availableBackends = [];
 let isWebauthSupported = false;
 let probeTimeout = null;
 let capabilityRequestId = 0;
+let lastCheckedServer = null;
 
-const isStandaloneWindow = new URLSearchParams(window.location.search).has("window");
+const urlParams = new URLSearchParams(window.location.search);
+const isStandaloneWindow = urlParams.has("window");
+const isMfaHandoffParam = urlParams.has("mfa");
 
 // Ring configuration
 const RING_CIRCUMFERENCE = 477.5; // 2 * PI * r (76)
@@ -102,16 +109,46 @@ function sendRuntimeMessage(payload) {
 
 // --- Standalone Window & Permission Helpers ---
 
-async function openStandaloneAuthWindow(stateToSave = null) {
+async function openStandaloneAuthWindow(stateToSave = null, { mfaHandoff = false } = {}) {
   if (stateToSave) {
     await chrome.storage.local.set(stateToSave);
   }
-  await chrome.windows.create({
-    url: chrome.runtime.getURL("popup.html?window=1"),
+  if (!mfaHandoff) {
+    await chrome.storage.session.remove([PENDING_MFA_KEY]);
+  }
+
+  const targetUrl = chrome.runtime.getURL(mfaHandoff ? "popup.html?window=1&mfa=1" : "popup.html?window=1");
+  const sessionData = await chrome.storage.session.get([STANDALONE_WINDOW_ID_KEY]);
+  const existingId = sessionData[STANDALONE_WINDOW_ID_KEY];
+
+  if (typeof existingId === "number") {
+    try {
+      const existingWin = await chrome.windows.get(existingId, { populate: true });
+      const existingTab = existingWin && Array.isArray(existingWin.tabs) ? existingWin.tabs[0] : null;
+      if (existingTab && typeof existingTab.id === "number") {
+        if (existingTab.url === targetUrl) {
+          await chrome.tabs.reload(existingTab.id);
+        } else {
+          await chrome.tabs.update(existingTab.id, { url: targetUrl });
+        }
+        await chrome.windows.update(existingId, { focused: true });
+        window.close();
+        return;
+      }
+    } catch {
+      // Existing standalone window was closed; create a new one below.
+    }
+  }
+
+  const created = await chrome.windows.create({
+    url: targetUrl,
     type: "popup",
     width: 380,
     height: 540
   });
+  if (created && typeof created.id === "number") {
+    await chrome.storage.session.set({ [STANDALONE_WINDOW_ID_KEY]: created.id });
+  }
   window.close();
 }
 
@@ -119,14 +156,15 @@ async function ensureHostPermission(server, usernameOverride = null) {
   const originPattern = getOriginPattern(server);
   const alreadyGranted = await chrome.permissions.contains({ origins: [originPattern] });
   if (alreadyGranted) {
-    return true;
+    return "granted";
   }
   const username = usernameOverride !== null ? usernameOverride : usernameInput.value.trim();
   if (!isStandaloneWindow) {
     await openStandaloneAuthWindow({ server, username });
-    return false;
+    return "handed_off";
   }
-  return await chrome.permissions.request({ origins: [originPattern] });
+  const granted = await chrome.permissions.request({ origins: [originPattern] });
+  return granted ? "granted" : "denied";
 }
 
 function setIdentityInputsLocked(locked) {
@@ -237,13 +275,14 @@ function startCountdown(validAfterSec, validBeforeSec) {
 
 // --- Webauth Events from Background Worker ---
 
-chrome.runtime.onMessage.addListener((msg) => {
-  if (!msg) return;
+chrome.runtime.onMessage.addListener((msg, sender) => {
+  if (!msg || (sender && sender.id !== chrome.runtime.id)) return;
   if (msg.type === "WEBAUTH_COMPLETE" && msg.success) {
     isWebauthPending = false;
     setIdentityInputsLocked(false);
     webauthLaunchBtn.disabled = false;
     webauthWaiting.style.display = "none";
+    showError(null);
     metaServer.textContent = msg.server;
     metaUsername.textContent = msg.username;
     startCountdown(msg.validAfter, msg.validBefore);
@@ -277,9 +316,11 @@ async function checkServerCapabilities() {
   const reqId = ++capabilityRequestId;
   const rawServer = serverInput.value.trim();
   if (!rawServer) {
+    lastCheckedServer = rawServer;
     permissionContainer.style.display = "none";
     webauthContainer.style.display = "none";
     credentialsContainer.style.display = "block";
+    usernameInput.required = true;
     passwordInput.required = true;
     loginBtn.style.display = "inline-flex";
     return;
@@ -289,9 +330,11 @@ async function checkServerCapabilities() {
   try {
     server = normalizeServerUrl(rawServer);
   } catch {
+    lastCheckedServer = rawServer;
     permissionContainer.style.display = "none";
     webauthContainer.style.display = "none";
     credentialsContainer.style.display = "block";
+    usernameInput.required = true;
     passwordInput.required = true;
     loginBtn.style.display = "inline-flex";
     return;
@@ -303,9 +346,11 @@ async function checkServerCapabilities() {
   }
 
   if (!hasPerm) {
+    lastCheckedServer = rawServer;
     permissionContainer.style.display = "block";
     webauthContainer.style.display = "none";
     credentialsContainer.style.display = "none";
+    usernameInput.required = false;
     passwordInput.required = false;
     loginBtn.style.display = "none";
     return;
@@ -316,7 +361,9 @@ async function checkServerCapabilities() {
     return;
   }
 
+  lastCheckedServer = rawServer;
   permissionContainer.style.display = "none";
+  usernameInput.required = true;
   if (isWebauthSupported) {
     webauthContainer.style.display = "block";
     credentialsContainer.style.display = "none";
@@ -350,16 +397,20 @@ function resetFormToLoginState() {
 
   permissionContainer.style.display = "none";
   credentialsContainer.style.display = "block";
+  usernameInput.required = true;
   passwordInput.required = true;
   mfaContainer.style.display = "none";
   otpInput.required = false;
   otpInput.value = "";
+  switchToU2fBtn.disabled = false;
+  mfaCancelBtn.disabled = false;
   u2fContainer.style.display = "none";
   u2fPulseIcon.style.display = "flex";
   u2fPromptText.textContent = "Please tap your hardware security key.";
   u2fSubText.textContent = "Waiting for browser prompt...";
   u2fSubText.style.display = "block";
   retryU2fBtn.style.display = "none";
+  u2fCancelBtn.disabled = false;
   webauthContainer.style.display = "none";
   webauthWaiting.style.display = "none";
   webauthLaunchBtn.disabled = false;
@@ -397,6 +448,8 @@ function setToMfaState() {
   const u2fEnabled = u2fToggle.checked;
   const hasU2f = availableBackends.includes("U2F") || availableBackends.includes("webauthn");
   switchToU2fBtn.style.display = u2fEnabled && hasU2f ? "block" : "none";
+  switchToU2fBtn.disabled = false;
+  mfaCancelBtn.disabled = false;
 
   otpInput.focus();
 }
@@ -539,15 +592,20 @@ async function runWebAuthnFlow() {
 
   // Toolbar popups auto-close when the native WebAuthn/YubiKey dialog steals focus.
   if (!isStandaloneWindow) {
-    await chrome.storage.session.set({
-      [PENDING_MFA_KEY]: {
-        server,
-        username,
-        backends: availableBackends,
-        startedAt: Date.now()
-      }
-    });
-    await openStandaloneAuthWindow({ server, username });
+    try {
+      await chrome.storage.session.set({
+        [PENDING_MFA_KEY]: {
+          server,
+          username,
+          backends: availableBackends,
+          startedAt: Date.now(),
+          handoffPending: true
+        }
+      });
+      await openStandaloneAuthWindow({ server, username }, { mfaHandoff: true });
+    } catch (err) {
+      showError(`Failed to open security key window: ${err.message}`);
+    }
     return;
   }
 
@@ -558,6 +616,7 @@ async function runWebAuthnFlow() {
   setToU2fState();
 
   try {
+    await sendRuntimeMessage({ type: "ENSURE_NET_RULES", server });
     const success = await doWebAuthn(server, signal);
     if (success && !u2fAborted && !signal.aborted) {
       const response = await sendRuntimeMessage({
@@ -574,6 +633,7 @@ async function runWebAuthnFlow() {
         showScreen(dashboardScreen);
       } else {
         const errMsg = response ? response.error : "Failed to generate certificate after security key validation.";
+        await notifyCancelMfa();
         resetFormToLoginState();
         await checkServerCapabilities();
         showError(errMsg);
@@ -595,6 +655,7 @@ async function runWebAuthnFlow() {
       switchToTotpBtn.style.display = "block";
       showError(`Security key validation failed: ${err.message}`);
     } else {
+      await notifyCancelMfa();
       resetFormToLoginState();
       await checkServerCapabilities();
       showError(`Security key validation failed: ${err.message}`);
@@ -604,7 +665,7 @@ async function runWebAuthnFlow() {
 
 // --- Permission Gate Action ---
 
-grantPermissionBtn.addEventListener("click", async () => {
+async function handleGrantPermission() {
   showError(null);
   let server;
   try {
@@ -616,7 +677,11 @@ grantPermissionBtn.addEventListener("click", async () => {
   const username = usernameInput.value.trim();
 
   if (!isStandaloneWindow) {
-    await openStandaloneAuthWindow({ server, username });
+    try {
+      await openStandaloneAuthWindow({ server, username });
+    } catch (err) {
+      showError(`Failed to open permission window: ${err.message}`);
+    }
     return;
   }
 
@@ -632,12 +697,38 @@ grantPermissionBtn.addEventListener("click", async () => {
   } catch (err) {
     showError(`Permission request failed: ${err.message}`);
   }
-});
+}
+
+grantPermissionBtn.addEventListener("click", handleGrantPermission);
 
 // --- Form Submissions ---
 
 loginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
+
+  if (!isMfaState && !isWebauthPending && serverInput.value.trim() !== lastCheckedServer) {
+    if (probeTimeout) {
+      clearTimeout(probeTimeout);
+      probeTimeout = null;
+    }
+    await checkServerCapabilities();
+    return;
+  }
+
+  if (permissionContainer.style.display !== "none") {
+    await handleGrantPermission();
+    return;
+  }
+  if (webauthContainer.style.display !== "none") {
+    if (!isWebauthPending && !webauthLaunchBtn.disabled) {
+      await handleWebauthLaunch();
+    }
+    return;
+  }
+  if (u2fContainer.style.display !== "none") {
+    return;
+  }
+
   showError(null);
 
   let server;
@@ -651,14 +742,17 @@ loginForm.addEventListener("submit", async (e) => {
   }
 
   if (!isMfaState) {
-    let granted = false;
+    let permStatus = "denied";
     try {
-      granted = await ensureHostPermission(server, username);
+      permStatus = await ensureHostPermission(server, username);
     } catch (err) {
       showError(`Permission request failed: ${err.message}`);
       return;
     }
-    if (!granted) {
+    if (permStatus === "handed_off") {
+      return;
+    }
+    if (permStatus !== "granted") {
       showError("Host permission is required to connect to this Keymaster server.");
       return;
     }
@@ -692,6 +786,7 @@ loginForm.addEventListener("submit", async (e) => {
           } else if (hasOtp) {
             setToMfaState();
           } else {
+            await notifyCancelMfa();
             passwordInput.value = "";
             loginBtn.disabled = false;
             loginBtnText.textContent = "Connect & Authenticate";
@@ -722,6 +817,8 @@ loginForm.addEventListener("submit", async (e) => {
     }
 
     loginBtn.disabled = true;
+    switchToU2fBtn.disabled = true;
+    mfaCancelBtn.disabled = true;
     loginBtnText.textContent = "Verifying...";
 
     try {
@@ -739,27 +836,47 @@ loginForm.addEventListener("submit", async (e) => {
         showScreen(dashboardScreen);
       } else {
         loginBtn.disabled = false;
+        switchToU2fBtn.disabled = false;
+        mfaCancelBtn.disabled = false;
         loginBtnText.textContent = "Verify Security Code";
         showError(response ? response.error : "Invalid MFA code. Please try again.");
       }
     } catch (err) {
       loginBtn.disabled = false;
+      switchToU2fBtn.disabled = false;
+      mfaCancelBtn.disabled = false;
       loginBtnText.textContent = "Verify Security Code";
       showError(err.message || "Invalid MFA code. Please try again.");
     }
   }
 });
 
-// --- MFA Switch & Retry Toggles ---
+// --- MFA Switch, Retry & Cancel Controls ---
 
-switchToU2fBtn.addEventListener("click", () => {
+async function notifyCancelMfa() {
+  try {
+    await sendRuntimeMessage({ type: "CANCEL_MFA" });
+  } catch (err) {
+    debugLog("CANCEL_MFA error:", err.message);
+  }
+}
+
+async function cancelMfaFlow() {
+  u2fAborted = true;
+  abortPendingWebAuthn();
+  await notifyCancelMfa();
+  resetFormToLoginState();
+  await checkServerCapabilities();
+}
+
+switchToU2fBtn.addEventListener("click", async () => {
   showError(null);
-  runWebAuthnFlow();
+  await runWebAuthnFlow();
 });
 
-retryU2fBtn.addEventListener("click", () => {
+retryU2fBtn.addEventListener("click", async () => {
   showError(null);
-  runWebAuthnFlow();
+  await runWebAuthnFlow();
 });
 
 switchToTotpBtn.addEventListener("click", () => {
@@ -768,6 +885,9 @@ switchToTotpBtn.addEventListener("click", () => {
   abortPendingWebAuthn();
   setToMfaState();
 });
+
+mfaCancelBtn.addEventListener("click", cancelMfaFlow);
+u2fCancelBtn.addEventListener("click", cancelMfaFlow);
 
 // --- Dashboard actions ---
 
@@ -778,8 +898,11 @@ renewBtn.addEventListener("click", async () => {
 
   if (serverText) {
     try {
-      const granted = await ensureHostPermission(serverText, usernameText);
-      if (!granted) {
+      const permStatus = await ensureHostPermission(serverText, usernameText);
+      if (permStatus === "handed_off") {
+        return;
+      }
+      if (permStatus !== "granted") {
         showError("Host permission is required to renew the certificate.");
         return;
       }
@@ -799,10 +922,11 @@ renewBtn.addEventListener("click", async () => {
 
     if (response && response.success) {
       startCountdown(response.validAfter, response.validBefore);
-      const originalBg = renewBtn.style.background;
+      if (renewFlashTimeout) clearTimeout(renewFlashTimeout);
       renewBtn.style.background = "var(--success)";
-      setTimeout(() => {
-        renewBtn.style.background = originalBg;
+      renewFlashTimeout = setTimeout(() => {
+        renewBtn.style.background = "";
+        renewFlashTimeout = null;
       }, 1000);
     } else {
       const errMsg = response ? response.error : "Session expired. Please log in again.";
@@ -850,7 +974,7 @@ logoutBtn.addEventListener("click", async () => {
 
 // --- Webauth Actions ---
 
-webauthLaunchBtn.addEventListener("click", async () => {
+async function handleWebauthLaunch() {
   showError(null);
   let server;
   let username;
@@ -862,14 +986,17 @@ webauthLaunchBtn.addEventListener("click", async () => {
     return;
   }
 
-  let granted = false;
+  let permStatus = "denied";
   try {
-    granted = await ensureHostPermission(server, username);
+    permStatus = await ensureHostPermission(server, username);
   } catch (err) {
     showError(`Permission request failed: ${err.message}`);
     return;
   }
-  if (!granted) {
+  if (permStatus === "handed_off") {
+    return;
+  }
+  if (permStatus !== "granted") {
     showError("Host permission is required to connect to this Keymaster server.");
     return;
   }
@@ -914,7 +1041,9 @@ webauthLaunchBtn.addEventListener("click", async () => {
     webauthWaiting.style.display = "none";
     showError(err.message || "Authentication failed or timed out.");
   }
-});
+}
+
+webauthLaunchBtn.addEventListener("click", handleWebauthLaunch);
 
 webauthCancelBtn.addEventListener("click", async () => {
   try {
@@ -976,22 +1105,23 @@ async function init() {
   const pendingMfa = sessionData[PENDING_MFA_KEY];
   if (
     isStandaloneWindow &&
+    isMfaHandoffParam &&
     pendingMfa &&
+    pendingMfa.handoffPending === true &&
     pendingMfa.server &&
     pendingMfa.username &&
     typeof pendingMfa.startedAt === "number" &&
     Date.now() - pendingMfa.startedAt < PENDING_MFA_TTL_MS
   ) {
-    await chrome.storage.session.remove([PENDING_MFA_KEY]);
+    // Flip handoffPending to false while keeping pendingMfa alive so background
+    // DNR reconciliation does not clear rules mid-MFA.
+    await chrome.storage.session.set({
+      [PENDING_MFA_KEY]: { ...pendingMfa, handoffPending: false }
+    });
     serverInput.value = pendingMfa.server;
     usernameInput.value = pendingMfa.username;
     availableBackends = Array.isArray(pendingMfa.backends) ? pendingMfa.backends : [];
     showScreen(loginScreen);
-    try {
-      await sendRuntimeMessage({ type: "ENSURE_NET_RULES", server: pendingMfa.server });
-    } catch (err) {
-      debugLog("ENSURE_NET_RULES failed:", err.message);
-    }
     await runWebAuthnFlow();
     return;
   }

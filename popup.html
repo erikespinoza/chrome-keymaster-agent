@@ -156,9 +156,14 @@
                 <input type="text" id="otp-input" placeholder="e.g. 123456" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code">
               </div>
             </div>
-            <button type="button" id="switch-to-u2f-btn" class="btn btn-secondary" style="margin-top: 8px; width: auto; font-size: 12px; padding: 6px 12px; display: none;">
-              Use Security Key
-            </button>
+            <div style="display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap;">
+              <button type="button" id="switch-to-u2f-btn" class="btn btn-secondary" style="width: auto; font-size: 12px; padding: 6px 12px; display: none;">
+                Use Security Key
+              </button>
+              <button type="button" id="mfa-cancel-btn" class="btn btn-secondary" style="width: auto; font-size: 12px; padding: 6px 12px;">
+                Cancel
+              </button>
+            </div>
           </div>
 
           <!-- U2F Prompt (conditionally displayed) -->
@@ -178,9 +183,14 @@
             <button type="button" id="retry-u2f-btn" class="btn btn-primary" style="display: none; margin-top: 12px;">
               Retry Security Key
             </button>
-            <button type="button" id="switch-to-totp-btn" class="btn btn-secondary" style="margin-top: 16px; width: auto; font-size: 12px; padding: 6px 12px; display: none;">
-              Use Authenticator Code
-            </button>
+            <div style="display: flex; gap: 8px; justify-content: center; margin-top: 16px; flex-wrap: wrap;">
+              <button type="button" id="switch-to-totp-btn" class="btn btn-secondary" style="width: auto; font-size: 12px; padding: 6px 12px; display: none;">
+                Use Authenticator Code
+              </button>
+              <button type="button" id="u2f-cancel-btn" class="btn btn-secondary" style="width: auto; font-size: 12px; padding: 6px 12px;">
+                Cancel
+              </button>
+            </div>
           </div>
 
           <!-- Submit Button -->

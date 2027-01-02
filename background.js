@@ -5,7 +5,6 @@ import {
   normalizeServerUrl,
   buildEndpointUrl,
   validateUsername,
-  getOriginPattern,
   fetchWithTimeout
 } from "./shared.js";
 
@@ -29,8 +28,6 @@ const KEY_RECORD_ID = "ed25519";
 
 const PENDING_WEBAUTH_KEY = "pendingWebauth";
 const WEBAUTH_TTL_MS = 2 * 60 * 1000;
-const PENDING_MFA_KEY = "pendingMfa";
-const PENDING_MFA_TTL_MS = 2 * 60 * 1000;
 const SESSION_EPOCH_KEY = "sessionEpoch";
 const VALID_AFTER_SKEW_TOLERANCE_SEC = 60n;
 const WEBAUTH_TIMEOUT_ALARM = "webauth-timeout";
@@ -331,7 +328,7 @@ async function getSshPublicKeyString(publicKey, comment = "chrome-keymaster-agen
   return `ssh-ed25519 ${base64Blob} ${comment}`;
 }
 
-async function parseAndValidateCertificate(certText, expectedPublicKey = null) {
+async function parseAndValidateCertificate(certText, expectedPublicKey = null, expectedPrincipal = null) {
   if (typeof certText !== "string") {
     throw new Error("Invalid certificate format returned by server.");
   }
@@ -383,9 +380,25 @@ async function parseAndValidateCertificate(certText, expectedPublicKey = null) {
   }
 
   buf.readString(); // key ID
-  const validPrincipals = buf.readString(); // valid principals
-  if (validPrincipals.length === 0) {
+  const validPrincipalsBytes = buf.readString(); // valid principals
+  if (validPrincipalsBytes.length === 0) {
     throw new Error("Certificate has no valid principals.");
+  }
+  const principalsBuf = new SSHBuffer(validPrincipalsBytes);
+  const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+  const principals = [];
+  while (principalsBuf.hasMore()) {
+    const rawPrincipal = principalsBuf.readString();
+    if (rawPrincipal.length === 0) {
+      throw new Error("Certificate contains an empty principal entry.");
+    }
+    principals.push(utf8Decoder.decode(rawPrincipal));
+  }
+  if (principals.length === 0) {
+    throw new Error("Certificate has no valid principals.");
+  }
+  if (expectedPrincipal && !principals.includes(expectedPrincipal)) {
+    throw new Error("Returned certificate principal does not match authenticated user.");
   }
   const validAfter = buf.readUint64();
   const validBefore = buf.readUint64();
@@ -410,7 +423,7 @@ async function parseAndValidateCertificate(certText, expectedPublicKey = null) {
     throw new Error("Certificate contains unexpected trailing bytes.");
   }
 
-  return { certBytes, comment, validAfter, validBefore };
+  return { certBytes, comment, principals, validAfter, validBefore };
 }
 
 function getCertificateTimeLeftMs(validAfterBigInt, validBeforeBigInt) {
@@ -466,29 +479,33 @@ function buildSignatureAnswer(signatureBytes) {
 // --- Badge Countdown Updating ---
 
 async function updateBadge() {
+  if (typeof chrome.action.setBadgeTextColor === "function") {
+    chrome.action.setBadgeTextColor({ color: "#FFFFFF" });
+  }
+
   const data = await chrome.storage.local.get(["certText", "validAfter", "validBefore"]);
   const validAfter = parseBigIntTimestamp(data.validAfter);
   const validBefore = parseBigIntTimestamp(data.validBefore);
 
   if (!data.certText || validBefore === null) {
     chrome.action.setBadgeText({ text: "x" });
-    chrome.action.setBadgeBackgroundColor({ color: "#D32F2F" });
+    chrome.action.setBadgeBackgroundColor({ color: "#D93025" });
     return;
   }
 
   const timeLeftMs = getCertificateTimeLeftMs(validAfter, validBefore);
   if (timeLeftMs <= 0) {
     chrome.action.setBadgeText({ text: "x" });
-    chrome.action.setBadgeBackgroundColor({ color: "#D32F2F" });
+    chrome.action.setBadgeBackgroundColor({ color: "#D93025" });
   } else {
     const hours = Math.floor(timeLeftMs / (3600 * 1000));
     chrome.action.setBadgeText({ text: hours + "h" });
     if (hours >= 8) {
-      chrome.action.setBadgeBackgroundColor({ color: "#10B981" });
+      chrome.action.setBadgeBackgroundColor({ color: "#1E8E3E" });
     } else if (hours >= 2) {
-      chrome.action.setBadgeBackgroundColor({ color: "#F59E0B" });
+      chrome.action.setBadgeBackgroundColor({ color: "#E37400" });
     } else {
-      chrome.action.setBadgeBackgroundColor({ color: "#EF4444" });
+      chrome.action.setBadgeBackgroundColor({ color: "#D93025" });
     }
   }
 }
@@ -496,7 +513,7 @@ async function updateBadge() {
 // --- SSH Agent External Connection Handler ---
 
 async function loadActiveCertificate() {
-  const certData = await chrome.storage.local.get(["certText", "validAfter", "validBefore"]);
+  const certData = await chrome.storage.local.get(["certText", "validAfter", "validBefore", "username"]);
   if (!certData.certText) {
     return null;
   }
@@ -512,7 +529,11 @@ async function loadActiveCertificate() {
     if (!keyPair) {
       return null;
     }
-    const parsed = await parseAndValidateCertificate(certData.certText, keyPair.publicKey);
+    const parsed = await parseAndValidateCertificate(
+      certData.certText,
+      keyPair.publicKey,
+      certData.username || null
+    );
     if (getCertificateTimeLeftMs(parsed.validAfter, parsed.validBefore) <= 0) {
       return null;
     }
@@ -650,7 +671,8 @@ chrome.runtime.onConnectExternal.addListener((port) => {
 
 // --- Scoped CSRF Bypass Rules (declarativeNetRequest) ---
 
-const NET_RULE_IDS = [1, 2, 3, 4];
+const NET_RULE_IDS = [1];
+const LEGACY_NET_RULE_IDS = [1, 2, 3, 4];
 let netRulesQueue = Promise.resolve();
 
 function enqueueNetRulesTask(task) {
@@ -664,7 +686,7 @@ async function _clearNetRules() {
     const existing = await chrome.declarativeNetRequest.getDynamicRules();
     const idsToRemove = existing
       .map((rule) => rule.id)
-      .filter((id) => NET_RULE_IDS.includes(id));
+      .filter((id) => LEGACY_NET_RULE_IDS.includes(id));
     if (idsToRemove.length === 0) {
       return;
     }
@@ -692,12 +714,7 @@ async function _registerNetRules(serverUrl) {
     return;
   }
 
-  const urlFilters = [
-    `|${normalized}/api/v0/login|`,
-    `|${normalized}/api/v0/TOTPAuth|`,
-    `|${normalized}/certgen/*`,
-    `|${normalized}/webauthn/*`
-  ];
+  const urlFilters = [`|${normalized}/certgen/*`];
 
   const rules = urlFilters.map((urlFilter, idx) => ({
     id: NET_RULE_IDS[idx],
@@ -719,7 +736,7 @@ async function _registerNetRules(serverUrl) {
 
   try {
     await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: NET_RULE_IDS,
+      removeRuleIds: LEGACY_NET_RULE_IDS,
       addRules: rules
     });
     debugLog("Registered path-scoped declarativeNetRequest rules for configured Keymaster host");
@@ -729,19 +746,13 @@ async function _registerNetRules(serverUrl) {
 }
 
 async function _reconcileNetRules() {
-  const [data, pendingWebauth, pendingMfa] = await Promise.all([
+  const [data, pendingWebauth] = await Promise.all([
     chrome.storage.local.get(["server", "authenticated", "certText", "validAfter", "validBefore"]),
-    getActivePendingWebauth(),
-    getActivePendingMfa()
+    getActivePendingWebauth()
   ]);
 
   if (pendingWebauth && pendingWebauth.server) {
     await _registerNetRules(pendingWebauth.server);
-    return;
-  }
-
-  if (pendingMfa && pendingMfa.server) {
-    await _registerNetRules(pendingMfa.server);
     return;
   }
 
@@ -812,7 +823,7 @@ async function requestCertificate(rawServer, rawUsername, options = {}) {
   }
 
   const certText = await response.text();
-  const parsedCert = await parseAndValidateCertificate(certText, keyPair.publicKey);
+  const parsedCert = await parseAndValidateCertificate(certText, keyPair.publicKey, username);
   const timeLeftMs = getCertificateTimeLeftMs(parsedCert.validAfter, parsedCert.validBefore);
   if (timeLeftMs <= 0) {
     throw new Error("Received certificate is not currently valid.");
@@ -846,10 +857,66 @@ async function requestCertificate(rawServer, rawUsername, options = {}) {
     await updateBadge();
     return {
       success: true,
+      server,
+      username,
       validAfter: parsedCert.validAfter.toString(),
       validBefore: parsedCert.validBefore.toString()
     };
   });
+}
+
+// --- Webauth Cookie Principal Helpers ---
+
+function decodeBase64UrlUtf8(base64url) {
+  let base64 = base64url.replace(/-/g, "+").replace(/_/g, "/");
+  const remainder = base64.length % 4;
+  if (remainder === 1) {
+    throw new Error("Invalid base64url length.");
+  }
+  if (remainder > 0) {
+    base64 += "=".repeat(4 - remainder);
+  }
+  const bytes = base64ToBytes(base64);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+function extractUsernameFromAuthCookie(cookieValue) {
+  if (typeof cookieValue !== "string") {
+    return null;
+  }
+  const parts = cookieValue.split(".");
+  if (parts.length !== 3 || !parts[1]) {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(decodeBase64UrlUtf8(parts[1]));
+    if (!payload || typeof payload !== "object" || payload.token_type !== "keymaster_auth") {
+      return null;
+    }
+    return validateUsername(payload.sub);
+  } catch {
+    return null;
+  }
+}
+
+async function findAuthCookieUsername(server, { storeId = null } = {}) {
+  const serverHost = new URL(server).hostname.toLowerCase();
+  const getAllOpts = { url: server, name: "auth_cookie" };
+  if (storeId) {
+    getAllOpts.storeId = storeId;
+  }
+  const cookies = await chrome.cookies.getAll(getAllOpts);
+  const matching = cookies.filter((c) => isMatchingHostOnlyAuthCookie(c, serverHost));
+  if (matching.length === 0) {
+    return { hasMatchingCookie: false, username: null };
+  }
+  for (const cookie of matching) {
+    const username = extractUsernameFromAuthCookie(cookie.value);
+    if (username) {
+      return { hasMatchingCookie: true, username };
+    }
+  }
+  return { hasMatchingCookie: true, username: null };
 }
 
 // --- Webauth Monitoring (MV3 Session Storage + Alarms) ---
@@ -893,23 +960,6 @@ async function readPendingWebauthState() {
 async function getActivePendingWebauth() {
   const { pending } = await readPendingWebauthState();
   return pending;
-}
-
-async function getActivePendingMfa() {
-  const sessionData = await chrome.storage.session.get([PENDING_MFA_KEY]);
-  const pending = sessionData[PENDING_MFA_KEY];
-  if (!pending) {
-    return null;
-  }
-  if (typeof pending.startedAt !== "number" || Date.now() - pending.startedAt >= PENDING_MFA_TTL_MS) {
-    await clearPendingMfa();
-    return null;
-  }
-  return pending;
-}
-
-async function clearPendingMfa() {
-  await chrome.storage.session.remove([PENDING_MFA_KEY]);
 }
 
 function broadcastWebauthEvent(message) {
@@ -975,22 +1025,24 @@ chrome.cookies.onChanged.addListener(async (changeInfo) => {
         break;
       }
 
-      const serverHost = new URL(pending.server).hostname.toLowerCase();
-      const getAllOpts = { url: pending.server, name: "auth_cookie" };
-      if (pending.cookieStoreId) {
-        getAllOpts.storeId = pending.cookieStoreId;
-      }
-      const cookies = await chrome.cookies.getAll(getAllOpts);
-      const hasMatchingCookie = cookies.some((c) => isMatchingHostOnlyAuthCookie(c, serverHost));
+      const { hasMatchingCookie, username } = await findAuthCookieUsername(pending.server, {
+        storeId: pending.cookieStoreId
+      });
       if (!hasMatchingCookie) {
         continue;
       }
 
       try {
+        if (!username) {
+          throw new Error(
+            "Unable to determine username from Keymaster auth_cookie. Server must issue standard Keymaster JWT session cookies."
+          );
+        }
+
         debugLog("Webauth: Matching host-only secure HttpOnly auth_cookie detected; attempting certificate request");
         // Attempt certificate issuance BEFORE closing the tab or clearing pending state.
         // Keymaster sets auth_cookie after factor 1 (password) and elevates it after 2FA/YubiKey.
-        const certResult = await requestCertificate(pending.server, pending.username, {
+        const certResult = await requestCertificate(pending.server, username, {
           expectedWebauthFlowId: pending.flowId
         });
 
@@ -1004,7 +1056,7 @@ chrome.cookies.onChanged.addListener(async (changeInfo) => {
           type: "WEBAUTH_COMPLETE",
           success: true,
           server: pending.server,
-          username: pending.username,
+          username,
           validAfter: certResult.validAfter,
           validBefore: certResult.validBefore
         });
@@ -1039,6 +1091,26 @@ chrome.cookies.onChanged.addListener(async (changeInfo) => {
     webauthProcessing = false;
   }
 });
+
+async function openLoginTabInNormalWindow(url) {
+  const normalWindows = await chrome.windows.getAll({ windowTypes: ["normal"] });
+  const targetWin =
+    normalWindows.find((w) => !w.incognito && w.focused) ||
+    normalWindows.find((w) => !w.incognito);
+
+  if (targetWin) {
+    const tab = await chrome.tabs.create({ url, windowId: targetWin.id });
+    await chrome.windows.update(targetWin.id, { focused: true }).catch(() => {});
+    return tab;
+  }
+
+  const createdWin = await chrome.windows.create({ url, incognito: false, focused: true });
+  const tab = createdWin && Array.isArray(createdWin.tabs) ? createdWin.tabs[0] : null;
+  if (!tab) {
+    throw new Error("Failed to open browser login tab.");
+  }
+  return tab;
+}
 
 // --- Popup Message Listener ---
 
@@ -1088,63 +1160,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
-  if (request.type === "PROBE_WEBAUTH") {
-    (async () => {
-      try {
-        const server = normalizeServerUrl(request.server);
-        const originPattern = getOriginPattern(server);
-        const hasPerm = await chrome.permissions.contains({ origins: [originPattern] });
-        if (!hasPerm) {
-          sendResponse({ supported: false, permissionRequired: true });
-          return;
-        }
-        const probeURL = buildEndpointUrl(server, "showAuthToken");
-        const response = await fetchWithTimeout(probeURL, { method: "HEAD", credentials: "omit" });
-        // Keymaster's ShowAuthTokenHandler only accepts GET/POST and responds 405 to HEAD.
-        const supported =
-          response.status === 405 ||
-          response.status === 200 ||
-          response.status === 302 ||
-          response.status === 401;
-        sendResponse({ supported, permissionRequired: false });
-      } catch (err) {
-        debugLog("Webauth support probe failed:", err.message);
-        sendResponse({ supported: false, permissionRequired: false });
-      }
-    })();
-    return true;
-  }
-
-  if (request.type === "ENSURE_NET_RULES") {
-    (async () => {
-      try {
-        const server = normalizeServerUrl(request.server);
-        await registerNetRules(server);
-        sendResponse({ success: true });
-      } catch (err) {
-        sendResponse({ success: false, error: err.message });
-      }
-    })();
-    return true;
-  }
-
   if (request.type === "CANCEL_WEBAUTH") {
     (async () => {
       try {
         await clearPendingWebauth({ closeTab: true });
-        await reconcileNetRules();
-        sendResponse({ success: true });
-      } catch (err) {
-        sendResponse({ success: false, error: err.message });
-      }
-    })();
-    return true;
-  }
-
-  if (request.type === "CANCEL_MFA") {
-    (async () => {
-      try {
-        await clearPendingMfa();
         await reconcileNetRules();
         sendResponse({ success: true });
       } catch (err) {
@@ -1159,18 +1178,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       let flowId = null;
       try {
         const server = normalizeServerUrl(request.server);
-        const username = validateUsername(request.username);
-        const serverHost = new URL(server).hostname.toLowerCase();
 
         await clearPendingWebauth({ closeTab: true });
-        await clearPendingMfa();
-        await chrome.storage.local.set({ server, username });
+        await chrome.storage.local.set({ server });
         await registerNetRules(server);
 
-        // 1. Check if a valid host-only secure HttpOnly auth_cookie already exists
-        const existingCookies = await chrome.cookies.getAll({ url: server, name: "auth_cookie" });
-        const hasValidCookie = existingCookies.some((c) => isMatchingHostOnlyAuthCookie(c, serverHost));
-        if (hasValidCookie) {
+        // 1. Check if a valid host-only secure HttpOnly JWT auth_cookie already exists
+        const { username } = await findAuthCookieUsername(server);
+        if (username) {
           try {
             const certResult = await requestCertificate(server, username);
             if (certResult.cancelled) {
@@ -1180,6 +1195,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             sendResponse({
               success: true,
               pending: false,
+              server,
+              username,
               validAfter: certResult.validAfter,
               validBefore: certResult.validBefore
             });
@@ -1194,7 +1211,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const provisionalPending = {
           flowId,
           server,
-          username,
           tabId: null,
           cookieStoreId: null,
           startedAt: Date.now()
@@ -1202,8 +1218,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         await chrome.storage.session.set({ [PENDING_WEBAUTH_KEY]: provisionalPending });
         await chrome.alarms.create(WEBAUTH_TIMEOUT_ALARM, { delayInMinutes: 2 });
 
-        const url = buildEndpointUrl(server, "showAuthToken", { user: username });
-        const tab = await chrome.tabs.create({ url });
+        const url = buildEndpointUrl(server, "profile");
+        const tab = await openLoginTabInNormalWindow(url);
 
         const latestSession = await chrome.storage.session.get([PENDING_WEBAUTH_KEY]);
         const latestPending = latestSession[PENDING_WEBAUTH_KEY];
@@ -1236,141 +1252,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
-  if (request.type === "LOGIN") {
-    (async () => {
-      try {
-        const server = normalizeServerUrl(request.server);
-        const username = validateUsername(request.username);
-        const { password } = request;
-        if (typeof password !== "string" || password.length === 0) {
-          throw new Error("Password is required.");
-        }
-
-        await clearPendingWebauth({ closeTab: true });
-        await clearPendingMfa();
-        await chrome.storage.local.set({ server, username });
-        await registerNetRules(server);
-
-        const loginURL = buildEndpointUrl(server, "api/v0/login");
-        const form = new URLSearchParams();
-        form.append("username", username);
-        form.append("password", password);
-
-        const loginResp = await fetchWithTimeout(loginURL, {
-          method: "POST",
-          body: form,
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json"
-          },
-          credentials: "include"
-        });
-
-        if (!loginResp.ok) {
-          if (loginResp.status === 401) {
-            throw new Error("Unauthorized. Please check your username and password.");
-          }
-          throw new Error(`Login failed with status: ${loginResp.status} ${loginResp.statusText}`);
-        }
-
-        let loginData;
-        try {
-          loginData = await loginResp.json();
-        } catch {
-          throw new Error("Keymaster server returned an unexpected non-JSON login response.");
-        }
-
-        const backends = Array.isArray(loginData.auth_backend) ? loginData.auth_backend : [];
-        const mfaRequired = backends.some((b) =>
-          ["TOTP", "SymantecVIP", "Okta2FA", "U2F", "webauthn"].includes(b)
-        );
-
-        if (mfaRequired) {
-          await chrome.storage.session.set({
-            [PENDING_MFA_KEY]: {
-              server,
-              username,
-              backends,
-              startedAt: Date.now(),
-              handoffPending: false
-            }
-          });
-          sendResponse({ success: true, mfaRequired: true, backends });
-        } else {
-          const certResult = await requestCertificate(server, username);
-          if (certResult.cancelled) {
-            sendResponse({ success: false, error: "Session was disconnected." });
-            return;
-          }
-          sendResponse({
-            success: true,
-            mfaRequired: false,
-            validAfter: certResult.validAfter,
-            validBefore: certResult.validBefore
-          });
-        }
-      } catch (err) {
-        console.error("Login process error:", err.message);
-        await reconcileNetRules();
-        sendResponse({ success: false, error: err.message });
-      }
-    })();
-    return true;
-  }
-
-  if (request.type === "SUBMIT_MFA") {
-    (async () => {
-      try {
-        await clearPendingWebauth({ closeTab: true });
-
-        const otpCode = typeof request.otpCode === "string" ? request.otpCode.trim() : "";
-        if (!otpCode) {
-          throw new Error("MFA security code is required.");
-        }
-
-        const data = await chrome.storage.local.get(["server", "username"]);
-        const server = normalizeServerUrl(data.server);
-        const username = validateUsername(data.username);
-
-        await registerNetRules(server);
-
-        const totpURL = buildEndpointUrl(server, "api/v0/TOTPAuth");
-        const form = new URLSearchParams();
-        form.append("OTP", otpCode);
-
-        const totpResp = await fetchWithTimeout(totpURL, {
-          method: "POST",
-          body: form,
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json"
-          },
-          credentials: "include"
-        });
-
-        if (!totpResp.ok) {
-          throw new Error(`MFA authentication failed: ${totpResp.status} ${totpResp.statusText}`);
-        }
-
-        const certResult = await requestCertificate(server, username);
-        if (certResult.cancelled) {
-          sendResponse({ success: false, error: "Session was disconnected." });
-          return;
-        }
-        await clearPendingMfa();
-        sendResponse({
-          success: true,
-          validAfter: certResult.validAfter,
-          validBefore: certResult.validBefore
-        });
-      } catch (err) {
-        console.error("MFA process error:", err.message);
-        sendResponse({ success: false, error: err.message });
-      }
-    })();
-    return true;
-  }
-
   if (request.type === "LOGOUT") {
     (async () => {
       try {
@@ -1378,8 +1259,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         await enqueueSessionStateTask(async () => {
           await bumpSessionEpoch();
           await clearPendingWebauth({ closeTab: true });
-          await clearPendingMfa();
+          await chrome.storage.session.remove(["pendingMfa"]);
           await chrome.storage.local.remove([
+            "username",
             "certText",
             "validAfter",
             "validBefore",
@@ -1434,46 +1316,38 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.type === "RENEW") {
     (async () => {
       try {
-        const data = await chrome.storage.local.get(["server", "username"]);
-        if (!data.server || !data.username) {
-          throw new Error("No existing configuration found. Please authenticate first.");
+        const data = await chrome.storage.local.get(["server"]);
+        if (!data.server) {
+          throw new Error("No existing configuration found. Please sign in first.");
         }
-        const certResult = await requestCertificate(data.server, data.username);
+        const server = normalizeServerUrl(data.server);
+        const { username } = await findAuthCookieUsername(server);
+        if (!username) {
+          await reconcileNetRules();
+          sendResponse({
+            success: false,
+            requiresReauth: true,
+            error: "Session expired. Please sign in again."
+          });
+          return;
+        }
+        const certResult = await requestCertificate(server, username);
         if (certResult.cancelled) {
           sendResponse({ success: false, error: "Session was disconnected." });
           return;
         }
         sendResponse({
           success: true,
+          server,
+          username,
           validAfter: certResult.validAfter,
           validBefore: certResult.validBefore
         });
       } catch (err) {
         console.error("Renewal failed:", err.message);
-        sendResponse({ success: false, error: err.message });
-      }
-    })();
-    return true;
-  }
-
-  if (request.type === "FETCH_CERT") {
-    (async () => {
-      try {
-        await clearPendingWebauth({ closeTab: true });
-        const certResult = await requestCertificate(request.server, request.username);
-        if (certResult.cancelled) {
-          sendResponse({ success: false, error: "Session was disconnected." });
-          return;
-        }
-        await clearPendingMfa();
-        sendResponse({
-          success: true,
-          validAfter: certResult.validAfter,
-          validBefore: certResult.validBefore
-        });
-      } catch (err) {
-        console.error("Certificate fetch failed:", err.message);
-        sendResponse({ success: false, error: err.message });
+        await reconcileNetRules();
+        const requiresReauth = err.status === 401 || err.status === 403;
+        sendResponse({ success: false, requiresReauth, error: err.message });
       }
     })();
     return true;
@@ -1493,6 +1367,7 @@ async function ensureBadgeAlarm() {
 
 async function initializeWorker() {
   await purgeLegacyJwkKeys();
+  await chrome.storage.session.remove(["pendingMfa"]);
   await ensureBadgeAlarm();
   await updateBadge();
   await reconcileNetRules();

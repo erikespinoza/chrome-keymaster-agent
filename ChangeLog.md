@@ -1,5 +1,31 @@
 # ChangeLog
 
+## 1.1.0
+
+- **Breaking Change — URL-Only Browser Sign-In (`background.js`, `popup.html`, `popup.css`, `popup.js`, `README.md`)**:
+  - Deprecated the `username` input and removed in-popup password, TOTP, and WebAuthn/U2F login flows (`LOGIN`, `SUBMIT_MFA`, `FETCH_CERT`, `PROBE_WEBAUTH`, `ENSURE_NET_RULES`, `CANCEL_MFA`, `PENDING_MFA_KEY`).
+  - Changed browser sign-in to open Keymaster's unconditionally registered `/profile` page (works even when `WebauthTokenForCliLifetime == 0`) instead of `/showAuthToken?user=<username>`.
+  - Added `extractUsernameFromAuthCookie()` and `findAuthCookieUsername()` to discover the authenticated username from Keymaster's host-only `Secure` + `HttpOnly` `auth_cookie` JWT (`token_type: "keymaster_auth"`, `sub` claim) during sign-in and **Renew**.
+  - Updated `parseAndValidateCertificate()` to decode OpenSSH `validPrincipals` entries and verify the issued SSH certificate includes the expected authenticated principal.
+  - Narrowed `declarativeNetRequest` header-stripping rules from 4 endpoints to 1 (`|/certgen/*`, rule ID `1`) while clearing legacy rule IDs `[1, 2, 3, 4]` and legacy `pendingMfa` session state on upgrade/disconnect.
+  - Updated **Disconnect** (`LOGOUT`) to clear stored `username` alongside certificate metadata and keys (preserving `server` URL for quick re-sign-in).
+- **Google Material / Prodaccess-Inspired UI Redesign (`popup.html`, `popup.css`, `popup.js`, `README.md`)**:
+  - Replaced the dark glassmorphism/neon styling and circular SVG countdown ring with a clean, compact utility layout modeled after Google Material / Chrome WebUI extensions.
+  - Added automatic Light & Dark theme support via `color-scheme: light dark` and `@media (prefers-color-scheme: dark)` using local system sans/monospace fonts (zero external requests).
+  - Added a utility header bar with a live status pill (`#header-status-pill`) reflecting auth and certificate lifecycle states.
+  - Replaced the dashboard ring with a semantic status banner card (`state-valid`, `state-warning`, `state-danger`), linear progress bar (`#countdown-progress-bar`), structured metadata rows (**Principal**, **Server**, and exact local **Expires** timestamp with full locale tooltip), and horizontal **Renew** / **Disconnect** actions.
+  - Replaced inline `renewBtn.style.background` flash styling with theme-safe `.btn-success-flash` class and timer cleanup on state transitions.
+- **Toolbar Badge Colors (`background.js`)**:
+  - Updated `updateBadge()` background colors to the Google Material palette (`#1E8E3E` green for `>= 8h`, `#E37400` orange for `2h–7h`, `#D93025` red for `< 2h` or expired/unauthenticated).
+  - Explicitly set white badge text via guarded `chrome.action.setBadgeTextColor({ color: "#FFFFFF" })`.
+- **Version Bump (`manifest.json`)**:
+  - Bumped extension version from `1.0.2` to `1.1.0`.
+- **Post-Review Fixes (`background.js`, `popup.html`, `popup.js`)**:
+  - Moved `#status-msg` directly under `<main>` so errors display on both dashboard and sign-in screens; kept transient **Renew** errors on the dashboard while transitioning expired sessions (`requiresReauth: true`) or expired certificates cleanly to sign-in.
+  - Stopped `countdownInterval` in `resetFormToLoginState()`, mutually disabled **Renew** and **Disconnect** during in-flight dashboard actions, and reconciled DNR rules on failed `RENEW`.
+  - Opened browser login tabs in a non-incognito normal window (`openLoginTabInNormalWindow`) to match the service worker cookie store.
+  - Passed stored `username` as `expectedPrincipal` in `loadActiveCertificate()` and removed the unused `getOriginPattern` import in `background.js`.
+
 ## 1.0.2
 
 - **Race Conditions & State Lifecycle (`background.js`, `popup.js`)**:

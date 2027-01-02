@@ -1,12 +1,13 @@
 // Keymaster Agent - Popup Logic
 
-const DEBUG = false;
-
-function debugLog(...args) {
-  if (DEBUG) {
-    console.log(...args);
-  }
-}
+import {
+  debugLog,
+  normalizeServerUrl,
+  validateUsername,
+  buildEndpointUrl,
+  getOriginPattern,
+  fetchWithTimeout
+} from "./shared.js";
 
 // Screen elements
 const loadingScreen = document.getElementById("loading-screen");
@@ -20,7 +21,12 @@ const usernameInput = document.getElementById("username-input");
 const credentialsContainer = document.getElementById("credentials-container");
 const passwordInput = document.getElementById("password-input");
 const togglePasswordBtn = document.getElementById("toggle-password-btn");
-const eyeIcon = document.getElementById("eye-icon");
+const eyeIconShow = document.getElementById("eye-icon-show");
+const eyeIconHide = document.getElementById("eye-icon-hide");
+
+// Permission gate elements
+const permissionContainer = document.getElementById("permission-container");
+const grantPermissionBtn = document.getElementById("grant-permission-btn");
 
 // MFA (TOTP) elements
 const mfaContainer = document.getElementById("mfa-container");
@@ -29,6 +35,10 @@ const switchToU2fBtn = document.getElementById("switch-to-u2f-btn");
 
 // U2F elements
 const u2fContainer = document.getElementById("u2f-container");
+const u2fPulseIcon = document.getElementById("u2f-pulse-icon");
+const u2fPromptText = document.getElementById("u2f-prompt-text");
+const u2fSubText = document.getElementById("u2f-sub-text");
+const retryU2fBtn = document.getElementById("retry-u2f-btn");
 const switchToTotpBtn = document.getElementById("switch-to-totp-btn");
 const u2fToggle = document.getElementById("u2f-toggle");
 
@@ -36,6 +46,7 @@ const u2fToggle = document.getElementById("u2f-toggle");
 const webauthContainer = document.getElementById("webauth-container");
 const webauthLaunchBtn = document.getElementById("webauth-launch-btn");
 const webauthWaiting = document.getElementById("webauth-waiting");
+const webauthCancelBtn = document.getElementById("webauth-cancel-btn");
 
 // General login controls
 const loginBtn = document.getElementById("login-btn");
@@ -53,16 +64,49 @@ const metaUsername = document.getElementById("meta-username");
 const renewBtn = document.getElementById("renew-btn");
 const logoutBtn = document.getElementById("logout-btn");
 
+const PENDING_MFA_KEY = "pendingMfa";
+const PENDING_MFA_TTL_MS = 2 * 60 * 1000;
+const DEFAULT_DURATION_MS = 16 * 3600 * 1000;
+
 let countdownInterval = null;
+let currentValidAfter = 0; // Unix timestamp in seconds
 let currentValidBefore = 0; // Unix timestamp in seconds
 let isMfaState = false;
+let isWebauthPending = false;
 let u2fAborted = false;
+let u2fAbortController = null;
 let availableBackends = [];
+let isWebauthSupported = false;
+let probeTimeout = null;
+let capabilityRequestId = 0;
 
 const isStandaloneWindow = new URLSearchParams(window.location.search).has("window");
 
-function openStandaloneAuthWindow() {
-  chrome.windows.create({
+// Ring configuration
+const RING_CIRCUMFERENCE = 477.5; // 2 * PI * r (76)
+progressRing.style.strokeDasharray = `${RING_CIRCUMFERENCE} ${RING_CIRCUMFERENCE}`;
+
+// --- Runtime Messaging Helper ---
+
+function sendRuntimeMessage(payload) {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage(payload, (response) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+      resolve(response);
+    });
+  });
+}
+
+// --- Standalone Window & Permission Helpers ---
+
+async function openStandaloneAuthWindow(stateToSave = null) {
+  if (stateToSave) {
+    await chrome.storage.local.set(stateToSave);
+  }
+  await chrome.windows.create({
     url: chrome.runtime.getURL("popup.html?window=1"),
     type: "popup",
     width: 380,
@@ -71,77 +115,23 @@ function openStandaloneAuthWindow() {
   window.close();
 }
 
-// Ring configuration
-const RING_CIRCUMFERENCE = 477.5; // 2 * PI * r (76)
-progressRing.style.strokeDasharray = `${RING_CIRCUMFERENCE} ${RING_CIRCUMFERENCE}`;
-
-// --- URL, Permission & Fetch Helpers ---
-
-function normalizeServerUrl(rawServer) {
-  if (typeof rawServer !== "string" || !rawServer.trim()) {
-    throw new Error("Server URL is required.");
-  }
-  let parsed;
-  try {
-    parsed = new URL(rawServer.trim());
-  } catch {
-    throw new Error("Invalid server URL.");
-  }
-  if (parsed.protocol !== "https:") {
-    throw new Error("Only HTTPS Keymaster server URLs are allowed.");
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error("Server URL must not contain embedded credentials.");
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Error("Server URL must not contain query parameters or fragments.");
-  }
-  const normalizedPath = parsed.pathname.replace(/\/+$/, "");
-  return `${parsed.origin}${normalizedPath}`;
-}
-
-function buildEndpointUrl(server, pathSuffix) {
-  const normalized = normalizeServerUrl(server);
-  const base = `${normalized}/`;
-  const cleanSuffix = pathSuffix.replace(/^\/+/, "");
-  return new URL(cleanSuffix, base).toString();
-}
-
-function getOriginPattern(server) {
-  const normalized = normalizeServerUrl(server);
-  return `${new URL(normalized).origin}/*`;
-}
-
-async function ensureHostPermission(server) {
+async function ensureHostPermission(server, usernameOverride = null) {
   const originPattern = getOriginPattern(server);
   const alreadyGranted = await chrome.permissions.contains({ origins: [originPattern] });
   if (alreadyGranted) {
     return true;
   }
+  const username = usernameOverride !== null ? usernameOverride : usernameInput.value.trim();
   if (!isStandaloneWindow) {
-    chrome.storage.local.set({ server, username: usernameInput.value.trim() });
-    openStandaloneAuthWindow();
+    await openStandaloneAuthWindow({ server, username });
     return false;
   }
   return await chrome.permissions.request({ origins: [originPattern] });
 }
 
-async function fetchWithTimeout(resource, options = {}) {
-  const { timeout = 10000 } = options;
-  const controller = new AbortController();
-  const id = setTimeout(() => controller.abort(), timeout);
-
-  try {
-    const response = await fetch(resource, {
-      ...options,
-      signal: controller.signal
-    });
-    clearTimeout(id);
-    return response;
-  } catch (error) {
-    clearTimeout(id);
-    throw error;
-  }
+function setIdentityInputsLocked(locked) {
+  serverInput.disabled = locked;
+  usernameInput.disabled = locked;
 }
 
 // --- Base64URL and Buffer Converters ---
@@ -173,7 +163,7 @@ function bufferToBase64Url(buffer) {
 // --- Screen Transitions ---
 
 function showScreen(screen) {
-  [loadingScreen, loginScreen, dashboardScreen].forEach(s => {
+  [loadingScreen, loginScreen, dashboardScreen].forEach((s) => {
     s.classList.remove("active");
   });
   screen.classList.add("active");
@@ -182,12 +172,8 @@ function showScreen(screen) {
 // --- Status/Error Message Helper ---
 
 function showError(msg) {
-  if (msg) {
-    statusText.textContent = msg;
-    statusMsg.style.display = "flex";
-  } else {
-    statusMsg.style.display = "none";
-  }
+  statusText.textContent = msg || "";
+  statusMsg.classList.toggle("visible", Boolean(msg));
 }
 
 // --- Password Visibility Toggle ---
@@ -195,25 +181,21 @@ function showError(msg) {
 togglePasswordBtn.addEventListener("click", () => {
   const isPassword = passwordInput.getAttribute("type") === "password";
   passwordInput.setAttribute("type", isPassword ? "text" : "password");
-
-  if (isPassword) {
-    eyeIcon.innerHTML = `
-      <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/>
-      <line x1="1" y1="1" x2="23" y2="23"/>
-    `;
-  } else {
-    eyeIcon.innerHTML = `
-      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
-      <circle cx="12" cy="12" r="3"/>
-    `;
-  }
+  eyeIconShow.style.display = isPassword ? "none" : "block";
+  eyeIconHide.style.display = isPassword ? "block" : "none";
 });
 
 // --- Real-time Countdown Timer ---
 
-function startCountdown(validBeforeSec) {
+function startCountdown(validAfterSec, validBeforeSec) {
   if (countdownInterval) clearInterval(countdownInterval);
-  currentValidBefore = Number(validBeforeSec);
+  currentValidAfter = Number(validAfterSec) || 0;
+  currentValidBefore = Number(validBeforeSec) || 0;
+
+  const totalDurationMs =
+    currentValidBefore > currentValidAfter && currentValidAfter > 0
+      ? (currentValidBefore - currentValidAfter) * 1000
+      : DEFAULT_DURATION_MS;
 
   const updateTimer = () => {
     const now = Date.now();
@@ -222,6 +204,7 @@ function startCountdown(validBeforeSec) {
 
     if (!Number.isFinite(timeLeftMs) || timeLeftMs <= 0) {
       clearInterval(countdownInterval);
+      countdownInterval = null;
       progressRing.style.strokeDashoffset = RING_CIRCUMFERENCE;
       expiredIcon.classList.add("active");
       timeLabel.textContent = "Expired";
@@ -242,8 +225,7 @@ function startCountdown(validBeforeSec) {
       timeDisplay.textContent = `${minutes}m ${seconds}s`;
     }
 
-    const MAX_DURATION_MS = 16 * 3600 * 1000;
-    const fraction = timeLeftMs / MAX_DURATION_MS;
+    const fraction = timeLeftMs / totalDurationMs;
     const clampedFraction = Math.max(0, Math.min(1, fraction));
     const offset = RING_CIRCUMFERENCE * (1 - clampedFraction);
     progressRing.style.strokeDashoffset = offset;
@@ -256,38 +238,49 @@ function startCountdown(validBeforeSec) {
 // --- Webauth Events from Background Worker ---
 
 chrome.runtime.onMessage.addListener((msg) => {
+  if (!msg) return;
   if (msg.type === "WEBAUTH_COMPLETE" && msg.success) {
+    isWebauthPending = false;
+    setIdentityInputsLocked(false);
     webauthLaunchBtn.disabled = false;
     webauthWaiting.style.display = "none";
     metaServer.textContent = msg.server;
     metaUsername.textContent = msg.username;
-    startCountdown(msg.validBefore);
+    startCountdown(msg.validAfter, msg.validBefore);
     showScreen(dashboardScreen);
   } else if (msg.type === "WEBAUTH_ERROR") {
+    isWebauthPending = false;
+    setIdentityInputsLocked(false);
     webauthLaunchBtn.disabled = false;
     webauthWaiting.style.display = "none";
     showError(msg.error || "Authentication failed or timed out.");
   }
 });
 
-// --- Initialize / Get Status ---
+// --- Server Capability Detection ---
 
-let isWebauthSupported = false;
-let probeTimeout = null;
-
-function probeWebauthSupport(server) {
-  return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ type: "PROBE_WEBAUTH", server }, (response) => {
-      resolve(!!response && response.supported);
-    });
-  });
+async function probeWebauthSupport(server) {
+  try {
+    const response = await sendRuntimeMessage({ type: "PROBE_WEBAUTH", server });
+    return Boolean(response && response.supported);
+  } catch (err) {
+    debugLog("PROBE_WEBAUTH failed:", err.message);
+    return false;
+  }
 }
 
 async function checkServerCapabilities() {
+  if (isMfaState || isWebauthPending) {
+    return;
+  }
+
+  const reqId = ++capabilityRequestId;
   const rawServer = serverInput.value.trim();
   if (!rawServer) {
+    permissionContainer.style.display = "none";
     webauthContainer.style.display = "none";
     credentialsContainer.style.display = "block";
+    passwordInput.required = true;
     loginBtn.style.display = "inline-flex";
     return;
   }
@@ -296,108 +289,97 @@ async function checkServerCapabilities() {
   try {
     server = normalizeServerUrl(rawServer);
   } catch {
+    permissionContainer.style.display = "none";
     webauthContainer.style.display = "none";
     credentialsContainer.style.display = "block";
+    passwordInput.required = true;
     loginBtn.style.display = "inline-flex";
     return;
   }
 
-  // Auto-probing only runs if host permission for this origin is already granted.
   const hasPerm = await chrome.permissions.contains({ origins: [getOriginPattern(server)] });
+  if (reqId !== capabilityRequestId || isMfaState || isWebauthPending) {
+    return;
+  }
+
   if (!hasPerm) {
+    permissionContainer.style.display = "block";
     webauthContainer.style.display = "none";
-    credentialsContainer.style.display = "block";
-    loginBtn.style.display = "inline-flex";
+    credentialsContainer.style.display = "none";
+    passwordInput.required = false;
+    loginBtn.style.display = "none";
     return;
   }
 
   isWebauthSupported = await probeWebauthSupport(server);
+  if (reqId !== capabilityRequestId || isMfaState || isWebauthPending) {
+    return;
+  }
 
+  permissionContainer.style.display = "none";
   if (isWebauthSupported) {
     webauthContainer.style.display = "block";
     credentialsContainer.style.display = "none";
+    passwordInput.required = false;
     loginBtn.style.display = "none";
   } else {
     webauthContainer.style.display = "none";
     credentialsContainer.style.display = "block";
+    passwordInput.required = true;
     loginBtn.style.display = "inline-flex";
   }
 }
 
-function init() {
-  showScreen(loadingScreen);
+// --- Form State Helpers ---
 
-  // Load U2F toggle state and setup change listener
-  chrome.storage.local.get(["u2fEnabled"]).then((data) => {
-    u2fToggle.checked = data.u2fEnabled !== false;
-  });
-
-  u2fToggle.addEventListener("change", () => {
-    chrome.storage.local.set({ u2fEnabled: u2fToggle.checked });
-  });
-
-  serverInput.addEventListener("blur", checkServerCapabilities);
-  serverInput.addEventListener("input", () => {
-    if (probeTimeout) clearTimeout(probeTimeout);
-    probeTimeout = setTimeout(checkServerCapabilities, 500);
-  });
-
-  chrome.runtime.sendMessage({ type: "GET_STATUS" }, (response) => {
-    if (response && response.authenticated) {
-      metaServer.textContent = response.server;
-      metaUsername.textContent = response.username;
-      startCountdown(response.validBefore);
-      showScreen(dashboardScreen);
-    } else {
-      const populateFields = (server, username) => {
-        serverInput.value = server || "";
-        usernameInput.value = username || "";
-        resetFormToLoginState();
-        if (response && response.webauthPending) {
-          webauthContainer.style.display = "block";
-          credentialsContainer.style.display = "none";
-          loginBtn.style.display = "none";
-          webauthLaunchBtn.disabled = true;
-          webauthWaiting.style.display = "block";
-        } else {
-          checkServerCapabilities();
-        }
-        showScreen(loginScreen);
-      };
-
-      if (response && (response.server || response.username)) {
-        populateFields(response.server, response.username);
-      } else {
-        chrome.storage.local.get(["server", "username"]).then((data) => {
-          populateFields(data.server, data.username);
-        });
-      }
-    }
-  });
+function abortPendingWebAuthn() {
+  if (u2fAbortController) {
+    u2fAbortController.abort();
+    u2fAbortController = null;
+  }
 }
 
 function resetFormToLoginState() {
+  u2fAborted = true;
+  abortPendingWebAuthn();
+  u2fAborted = false;
+
   isMfaState = false;
+  isWebauthPending = false;
+  setIdentityInputsLocked(false);
+
+  permissionContainer.style.display = "none";
   credentialsContainer.style.display = "block";
   passwordInput.required = true;
   mfaContainer.style.display = "none";
   otpInput.required = false;
   otpInput.value = "";
   u2fContainer.style.display = "none";
+  u2fPulseIcon.style.display = "flex";
+  u2fPromptText.textContent = "Please tap your hardware security key.";
+  u2fSubText.textContent = "Waiting for browser prompt...";
+  u2fSubText.style.display = "block";
+  retryU2fBtn.style.display = "none";
+  webauthContainer.style.display = "none";
+  webauthWaiting.style.display = "none";
+  webauthLaunchBtn.disabled = false;
   loginBtn.style.display = "inline-flex";
   loginBtnText.textContent = "Connect & Authenticate";
   loginBtn.disabled = false;
   showError(null);
-  u2fAborted = false;
-
-  webauthWaiting.style.display = "none";
-  webauthLaunchBtn.disabled = false;
 }
 
 function setToMfaState() {
-  isMfaState = true;
   u2fAborted = true;
+  abortPendingWebAuthn();
+
+  isMfaState = true;
+  isWebauthPending = false;
+  setIdentityInputsLocked(true);
+
+  permissionContainer.style.display = "none";
   credentialsContainer.style.display = "none";
+  webauthContainer.style.display = "none";
   passwordInput.required = false;
   passwordInput.value = "";
 
@@ -406,6 +388,7 @@ function setToMfaState() {
   otpInput.value = "";
 
   u2fContainer.style.display = "none";
+  retryU2fBtn.style.display = "none";
 
   loginBtn.style.display = "inline-flex";
   loginBtnText.textContent = "Verify Security Code";
@@ -420,8 +403,13 @@ function setToMfaState() {
 
 function setToU2fState() {
   isMfaState = true;
+  isWebauthPending = false;
   u2fAborted = false;
+  setIdentityInputsLocked(true);
+
+  permissionContainer.style.display = "none";
   credentialsContainer.style.display = "none";
+  webauthContainer.style.display = "none";
   passwordInput.required = false;
   passwordInput.value = "";
 
@@ -429,6 +417,11 @@ function setToU2fState() {
   otpInput.required = false;
 
   u2fContainer.style.display = "block";
+  u2fPulseIcon.style.display = "flex";
+  u2fPromptText.textContent = "Please tap your hardware security key.";
+  u2fSubText.textContent = "Waiting for browser prompt...";
+  u2fSubText.style.display = "block";
+  retryU2fBtn.style.display = "none";
   loginBtn.style.display = "none";
 
   const hasOtp =
@@ -440,11 +433,12 @@ function setToU2fState() {
 
 // --- WebAuthn Flow Implementation ---
 
-async function doWebAuthn(server) {
+async function doWebAuthn(server, signal) {
   const beginURL = buildEndpointUrl(server, "webauthn/AuthBegin/");
   debugLog("Fetching WebAuthn challenge");
   const beginResp = await fetchWithTimeout(beginURL, {
     method: "GET",
+    headers: { "Accept": "application/json" },
     credentials: "include"
   });
   if (!beginResp.ok) {
@@ -452,7 +446,7 @@ async function doWebAuthn(server) {
   }
   const assertionData = await beginResp.json();
 
-  if (u2fAborted) return;
+  if (u2fAborted || (signal && signal.aborted)) return;
 
   const originalOptions = assertionData && assertionData.publicKey;
   if (!originalOptions || !originalOptions.challenge) {
@@ -471,22 +465,35 @@ async function doWebAuthn(server) {
     challenge: base64UrlToBuffer(originalOptions.challenge),
     rpId: originalOptions.rpId,
     allowCredentials: Array.isArray(originalOptions.allowCredentials)
-      ? originalOptions.allowCredentials.map((cred) => ({
-          type: cred.type,
-          id: base64UrlToBuffer(cred.id)
-        }))
+      ? originalOptions.allowCredentials.map((cred) => {
+          const item = {
+            type: cred.type,
+            id: base64UrlToBuffer(cred.id)
+          };
+          if (Array.isArray(cred.transports)) {
+            item.transports = cred.transports;
+          }
+          return item;
+        })
       : [],
     userVerification: originalOptions.userVerification || "preferred",
     timeout: originalOptions.timeout || 60000
   };
 
+  if (originalOptions.extensions && typeof originalOptions.extensions === "object") {
+    parsedOptions.extensions = originalOptions.extensions;
+  }
+
   debugLog("Requesting security key assertion via WebAuthn API");
-  const assertion = await navigator.credentials.get({ publicKey: parsedOptions });
+  const assertion = await navigator.credentials.get({
+    publicKey: parsedOptions,
+    signal
+  });
   if (!assertion) {
     throw new Error("No hardware credentials assertion returned by browser");
   }
 
-  if (u2fAborted) return;
+  if (u2fAborted || (signal && signal.aborted)) return;
 
   const finishPayload = {
     id: assertion.id,
@@ -521,67 +528,84 @@ async function doWebAuthn(server) {
 
 async function runWebAuthnFlow() {
   let server;
+  let username;
   try {
     server = normalizeServerUrl(serverInput.value);
+    username = validateUsername(usernameInput.value);
   } catch (err) {
     showError(err.message);
     return;
   }
-  const username = usernameInput.value.trim();
 
   // Toolbar popups auto-close when the native WebAuthn/YubiKey dialog steals focus.
   if (!isStandaloneWindow) {
-    chrome.storage.local.set({ server, username });
-    openStandaloneAuthWindow();
+    await chrome.storage.session.set({
+      [PENDING_MFA_KEY]: {
+        server,
+        username,
+        backends: availableBackends,
+        startedAt: Date.now()
+      }
+    });
+    await openStandaloneAuthWindow({ server, username });
     return;
   }
+
+  abortPendingWebAuthn();
+  u2fAbortController = new AbortController();
+  const { signal } = u2fAbortController;
 
   setToU2fState();
 
   try {
-    const success = await doWebAuthn(server);
-    if (success && !u2fAborted) {
-      chrome.runtime.sendMessage(
-        {
-          type: "FETCH_CERT",
-          server,
-          username
-        },
-        (response) => {
-          if (response && response.success) {
-            metaServer.textContent = server;
-            metaUsername.textContent = username;
-            startCountdown(response.validBefore);
-            showScreen(dashboardScreen);
-          } else {
-            showError(response ? response.error : "Failed to generate certificate after security key validation.");
-            resetFormToLoginState();
-          }
-        }
-      );
+    const success = await doWebAuthn(server, signal);
+    if (success && !u2fAborted && !signal.aborted) {
+      const response = await sendRuntimeMessage({
+        type: "FETCH_CERT",
+        server,
+        username
+      });
+      if (response && response.success) {
+        isMfaState = false;
+        setIdentityInputsLocked(false);
+        metaServer.textContent = server;
+        metaUsername.textContent = username;
+        startCountdown(response.validAfter, response.validBefore);
+        showScreen(dashboardScreen);
+      } else {
+        const errMsg = response ? response.error : "Failed to generate certificate after security key validation.";
+        resetFormToLoginState();
+        await checkServerCapabilities();
+        showError(errMsg);
+      }
     }
   } catch (err) {
-    if (!u2fAborted) {
+    if (u2fAborted || (err && err.name === "AbortError")) {
+      return;
+    }
+    const hasOtp =
+      availableBackends.includes("TOTP") ||
+      availableBackends.includes("SymantecVIP") ||
+      availableBackends.includes("Okta2FA");
+    if (hasOtp) {
+      u2fPulseIcon.style.display = "none";
+      u2fPromptText.textContent = "Security key validation did not complete.";
+      u2fSubText.style.display = "none";
+      retryU2fBtn.style.display = "inline-flex";
+      switchToTotpBtn.style.display = "block";
       showError(`Security key validation failed: ${err.message}`);
-      const hasOtp =
-        availableBackends.includes("TOTP") ||
-        availableBackends.includes("SymantecVIP") ||
-        availableBackends.includes("Okta2FA");
-      if (hasOtp) {
-        switchToTotpBtn.style.display = "block";
-      } else {
-        resetFormToLoginState();
-      }
+    } else {
+      resetFormToLoginState();
+      await checkServerCapabilities();
+      showError(`Security key validation failed: ${err.message}`);
     }
   }
 }
 
-// --- Form Submissions ---
+// --- Permission Gate Action ---
 
-loginForm.addEventListener("submit", async (e) => {
-  e.preventDefault();
+grantPermissionBtn.addEventListener("click", async () => {
   showError(null);
-
   let server;
   try {
     server = normalizeServerUrl(serverInput.value);
@@ -591,10 +615,45 @@ loginForm.addEventListener("submit", async (e) => {
   }
   const username = usernameInput.value.trim();
 
+  if (!isStandaloneWindow) {
+    await openStandaloneAuthWindow({ server, username });
+    return;
+  }
+
+  try {
+    const granted = await chrome.permissions.request({ origins: [getOriginPattern(server)] });
+    if (!granted) {
+      showError("Host permission is required to connect to this Keymaster server.");
+      return;
+    }
+    await chrome.storage.local.set({ server, username });
+    showError(null);
+    await checkServerCapabilities();
+  } catch (err) {
+    showError(`Permission request failed: ${err.message}`);
+  }
+});
+
+// --- Form Submissions ---
+
+loginForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  showError(null);
+
+  let server;
+  let username;
+  try {
+    server = normalizeServerUrl(serverInput.value);
+    username = validateUsername(usernameInput.value);
+  } catch (err) {
+    showError(err.message);
+    return;
+  }
+
   if (!isMfaState) {
     let granted = false;
     try {
-      granted = await ensureHostPermission(server);
+      granted = await ensureHostPermission(server, username);
     } catch (err) {
       showError(`Permission request failed: ${err.message}`);
       return;
@@ -605,52 +664,56 @@ loginForm.addEventListener("submit", async (e) => {
     }
 
     const password = passwordInput.value;
-    chrome.storage.local.set({ server, username });
+    await chrome.storage.local.set({ server, username });
 
     loginBtn.disabled = true;
     loginBtnText.textContent = "Authenticating...";
 
-    chrome.runtime.sendMessage(
-      {
+    try {
+      const response = await sendRuntimeMessage({
         type: "LOGIN",
         server,
         username,
         password
-      },
-      (response) => {
-        if (response && response.success) {
-          if (response.mfaRequired) {
-            availableBackends = response.backends || [];
-            const u2fEnabled = u2fToggle.checked;
-            const hasU2f = availableBackends.includes("U2F") || availableBackends.includes("webauthn");
-            const hasOtp =
-              availableBackends.includes("TOTP") ||
-              availableBackends.includes("SymantecVIP") ||
-              availableBackends.includes("Okta2FA");
+      });
 
-            if (u2fEnabled && hasU2f) {
-              runWebAuthnFlow();
-            } else if (hasOtp) {
-              setToMfaState();
-            } else {
-              loginBtn.disabled = false;
-              loginBtnText.textContent = "Connect & Authenticate";
-              showError("Security Keys (U2F) is required by server, but disabled in settings.");
-            }
+      if (response && response.success) {
+        if (response.mfaRequired) {
+          availableBackends = response.backends || [];
+          const u2fEnabled = u2fToggle.checked;
+          const hasU2f = availableBackends.includes("U2F") || availableBackends.includes("webauthn");
+          const hasOtp =
+            availableBackends.includes("TOTP") ||
+            availableBackends.includes("SymantecVIP") ||
+            availableBackends.includes("Okta2FA");
+
+          if (u2fEnabled && hasU2f) {
+            await runWebAuthnFlow();
+          } else if (hasOtp) {
+            setToMfaState();
           } else {
             passwordInput.value = "";
-            metaServer.textContent = server;
-            metaUsername.textContent = username;
-            startCountdown(response.validBefore);
-            showScreen(dashboardScreen);
+            loginBtn.disabled = false;
+            loginBtnText.textContent = "Connect & Authenticate";
+            showError("Security Keys (U2F) is required by server, but disabled in settings.");
           }
         } else {
-          loginBtn.disabled = false;
-          loginBtnText.textContent = "Connect & Authenticate";
-          showError(response ? response.error : "Connection failed. Please check server URL and credentials.");
+          passwordInput.value = "";
+          metaServer.textContent = server;
+          metaUsername.textContent = username;
+          startCountdown(response.validAfter, response.validBefore);
+          showScreen(dashboardScreen);
         }
+      } else {
+        loginBtn.disabled = false;
+        loginBtnText.textContent = "Connect & Authenticate";
+        showError(response ? response.error : "Connection failed. Please check server URL and credentials.");
       }
-    );
+    } catch (err) {
+      loginBtn.disabled = false;
+      loginBtnText.textContent = "Connect & Authenticate";
+      showError(err.message || "Connection failed. Please check server URL and credentials.");
+    }
   } else {
     const otpCode = otpInput.value.trim();
     if (!otpCode) {
@@ -661,36 +724,48 @@ loginForm.addEventListener("submit", async (e) => {
     loginBtn.disabled = true;
     loginBtnText.textContent = "Verifying...";
 
-    chrome.runtime.sendMessage(
-      {
+    try {
+      const response = await sendRuntimeMessage({
         type: "SUBMIT_MFA",
         otpCode
-      },
-      (response) => {
-        if (response && response.success) {
-          metaServer.textContent = server;
-          metaUsername.textContent = username;
-          startCountdown(response.validBefore);
-          showScreen(dashboardScreen);
-        } else {
-          loginBtn.disabled = false;
-          loginBtnText.textContent = "Verify Security Code";
-          showError(response ? response.error : "Invalid MFA code. Please try again.");
-        }
+      });
+
+      if (response && response.success) {
+        isMfaState = false;
+        setIdentityInputsLocked(false);
+        metaServer.textContent = server;
+        metaUsername.textContent = username;
+        startCountdown(response.validAfter, response.validBefore);
+        showScreen(dashboardScreen);
+      } else {
+        loginBtn.disabled = false;
+        loginBtnText.textContent = "Verify Security Code";
+        showError(response ? response.error : "Invalid MFA code. Please try again.");
       }
-    );
+    } catch (err) {
+      loginBtn.disabled = false;
+      loginBtnText.textContent = "Verify Security Code";
+      showError(err.message || "Invalid MFA code. Please try again.");
+    }
   }
 });
 
-// --- MFA Switch Toggles ---
+// --- MFA Switch & Retry Toggles ---
 
 switchToU2fBtn.addEventListener("click", () => {
   showError(null);
   runWebAuthnFlow();
 });
 
+retryU2fBtn.addEventListener("click", () => {
+  showError(null);
+  runWebAuthnFlow();
+});
+
 switchToTotpBtn.addEventListener("click", () => {
   showError(null);
+  u2fAborted = true;
+  abortPendingWebAuthn();
   setToMfaState();
 });
 
@@ -699,9 +774,11 @@ switchToTotpBtn.addEventListener("click", () => {
 renewBtn.addEventListener("click", async () => {
   const originalText = renewBtn.querySelector("span").textContent;
   const serverText = metaServer.textContent.trim();
+  const usernameText = metaUsername.textContent.trim();
+
   if (serverText) {
     try {
-      const granted = await ensureHostPermission(serverText);
+      const granted = await ensureHostPermission(serverText, usernameText);
       if (!granted) {
         showError("Host permission is required to renew the certificate.");
         return;
@@ -715,38 +792,60 @@ renewBtn.addEventListener("click", async () => {
   renewBtn.disabled = true;
   renewBtn.querySelector("span").textContent = "Renewing...";
 
-  chrome.runtime.sendMessage({ type: "RENEW" }, (response) => {
+  try {
+    const response = await sendRuntimeMessage({ type: "RENEW" });
     renewBtn.disabled = false;
     renewBtn.querySelector("span").textContent = originalText;
 
     if (response && response.success) {
-      startCountdown(response.validBefore);
+      startCountdown(response.validAfter, response.validBefore);
       const originalBg = renewBtn.style.background;
       renewBtn.style.background = "var(--success)";
       setTimeout(() => {
         renewBtn.style.background = originalBg;
       }, 1000);
     } else {
-      showError(response ? response.error : "Session expired. Please log in again.");
+      const errMsg = response ? response.error : "Session expired. Please log in again.";
+      serverInput.value = serverText;
+      usernameInput.value = usernameText;
       resetFormToLoginState();
+      await checkServerCapabilities();
       showScreen(loginScreen);
+      showError(errMsg);
     }
-  });
+  } catch (err) {
+    renewBtn.disabled = false;
+    renewBtn.querySelector("span").textContent = originalText;
+    serverInput.value = serverText;
+    usernameInput.value = usernameText;
+    resetFormToLoginState();
+    await checkServerCapabilities();
+    showScreen(loginScreen);
+    showError(err.message || "Session expired. Please log in again.");
+  }
 });
 
-logoutBtn.addEventListener("click", () => {
+logoutBtn.addEventListener("click", async () => {
   logoutBtn.disabled = true;
-  chrome.runtime.sendMessage({ type: "LOGOUT" }, () => {
+  try {
+    await sendRuntimeMessage({ type: "LOGOUT" });
+  } catch (err) {
+    debugLog("LOGOUT message error:", err.message);
+  } finally {
     logoutBtn.disabled = false;
-    if (countdownInterval) clearInterval(countdownInterval);
+  }
 
-    chrome.storage.local.get(["server", "username"]).then((data) => {
-      serverInput.value = data.server || "";
-      usernameInput.value = data.username || "";
-      resetFormToLoginState();
-      showScreen(loginScreen);
-    });
-  });
+  if (countdownInterval) {
+    clearInterval(countdownInterval);
+    countdownInterval = null;
+  }
+
+  const data = await chrome.storage.local.get(["server", "username"]);
+  serverInput.value = data.server || "";
+  usernameInput.value = data.username || "";
+  resetFormToLoginState();
+  await checkServerCapabilities();
+  showScreen(loginScreen);
 });
 
 // --- Webauth Actions ---
@@ -754,22 +853,18 @@ logoutBtn.addEventListener("click", () => {
 webauthLaunchBtn.addEventListener("click", async () => {
   showError(null);
   let server;
+  let username;
   try {
     server = normalizeServerUrl(serverInput.value);
+    username = validateUsername(usernameInput.value);
   } catch (err) {
     showError(err.message);
-    return;
-  }
-  const username = usernameInput.value.trim();
-
-  if (!username) {
-    showError("Please enter your Username first.");
     return;
   }
 
   let granted = false;
   try {
-    granted = await ensureHostPermission(server);
+    granted = await ensureHostPermission(server, username);
   } catch (err) {
     showError(`Permission request failed: ${err.message}`);
     return;
@@ -779,36 +874,154 @@ webauthLaunchBtn.addEventListener("click", async () => {
     return;
   }
 
-  chrome.storage.local.set({ server, username });
+  await chrome.storage.local.set({ server, username });
 
+  isWebauthPending = true;
+  setIdentityInputsLocked(true);
   webauthLaunchBtn.disabled = true;
   webauthWaiting.style.display = "block";
 
-  chrome.runtime.sendMessage(
-    {
+  try {
+    const response = await sendRuntimeMessage({
       type: "START_WEBAUTH",
       server,
       username
-    },
-    (response) => {
-      if (response && response.success) {
-        if (!response.pending && response.validBefore) {
-          webauthLaunchBtn.disabled = false;
-          webauthWaiting.style.display = "none";
-          metaServer.textContent = server;
-          metaUsername.textContent = username;
-          startCountdown(response.validBefore);
-          showScreen(dashboardScreen);
-        }
-        // If pending === true, wait for WEBAUTH_COMPLETE / WEBAUTH_ERROR broadcast.
-      } else {
+    });
+
+    if (response && response.success) {
+      if (!response.pending && response.validBefore) {
+        isWebauthPending = false;
+        setIdentityInputsLocked(false);
         webauthLaunchBtn.disabled = false;
         webauthWaiting.style.display = "none";
-        showError(response ? response.error : "Authentication failed or timed out.");
+        metaServer.textContent = server;
+        metaUsername.textContent = username;
+        startCountdown(response.validAfter, response.validBefore);
+        showScreen(dashboardScreen);
       }
+      // If pending === true, wait for WEBAUTH_COMPLETE / WEBAUTH_ERROR broadcast.
+    } else {
+      isWebauthPending = false;
+      setIdentityInputsLocked(false);
+      webauthLaunchBtn.disabled = false;
+      webauthWaiting.style.display = "none";
+      showError(response ? response.error : "Authentication failed or timed out.");
     }
-  );
+  } catch (err) {
+    isWebauthPending = false;
+    setIdentityInputsLocked(false);
+    webauthLaunchBtn.disabled = false;
+    webauthWaiting.style.display = "none";
+    showError(err.message || "Authentication failed or timed out.");
+  }
 });
+
+webauthCancelBtn.addEventListener("click", async () => {
+  try {
+    await sendRuntimeMessage({ type: "CANCEL_WEBAUTH" });
+  } catch (err) {
+    debugLog("CANCEL_WEBAUTH error:", err.message);
+  }
+  isWebauthPending = false;
+  setIdentityInputsLocked(false);
+  resetFormToLoginState();
+  await checkServerCapabilities();
+});
+
+// --- Initialize / Get Status ---
+
+async function init() {
+  showScreen(loadingScreen);
+
+  // Load U2F toggle state and setup change listener
+  const prefData = await chrome.storage.local.get(["u2fEnabled"]);
+  u2fToggle.checked = prefData.u2fEnabled !== false;
+
+  u2fToggle.addEventListener("change", () => {
+    chrome.storage.local.set({ u2fEnabled: u2fToggle.checked });
+  });
+
+  serverInput.addEventListener("blur", () => {
+    if (!isMfaState && !isWebauthPending) {
+      checkServerCapabilities();
+    }
+  });
+  serverInput.addEventListener("input", () => {
+    if (isMfaState || isWebauthPending) {
+      return;
+    }
+    if (probeTimeout) clearTimeout(probeTimeout);
+    probeTimeout = setTimeout(checkServerCapabilities, 500);
+  });
+
+  let response = null;
+  let sessionData = {};
+  try {
+    [response, sessionData] = await Promise.all([
+      sendRuntimeMessage({ type: "GET_STATUS" }),
+      chrome.storage.session.get([PENDING_MFA_KEY])
+    ]);
+  } catch (err) {
+    debugLog("Init status fetch failed:", err.message);
+  }
+
+  if (response && response.authenticated) {
+    metaServer.textContent = response.server;
+    metaUsername.textContent = response.username;
+    startCountdown(response.validAfter, response.validBefore);
+    showScreen(dashboardScreen);
+    return;
+  }
+
+  const pendingMfa = sessionData[PENDING_MFA_KEY];
+  if (
+    isStandaloneWindow &&
+    pendingMfa &&
+    pendingMfa.server &&
+    pendingMfa.username &&
+    typeof pendingMfa.startedAt === "number" &&
+    Date.now() - pendingMfa.startedAt < PENDING_MFA_TTL_MS
+  ) {
+    await chrome.storage.session.remove([PENDING_MFA_KEY]);
+    serverInput.value = pendingMfa.server;
+    usernameInput.value = pendingMfa.username;
+    availableBackends = Array.isArray(pendingMfa.backends) ? pendingMfa.backends : [];
+    showScreen(loginScreen);
+    try {
+      await sendRuntimeMessage({ type: "ENSURE_NET_RULES", server: pendingMfa.server });
+    } catch (err) {
+      debugLog("ENSURE_NET_RULES failed:", err.message);
+    }
+    await runWebAuthnFlow();
+    return;
+  }
+
+  const populateFields = async (server, username) => {
+    serverInput.value = server || "";
+    usernameInput.value = username || "";
+    resetFormToLoginState();
+    if (response && response.webauthPending) {
+      isWebauthPending = true;
+      setIdentityInputsLocked(true);
+      webauthContainer.style.display = "block";
+      credentialsContainer.style.display = "none";
+      passwordInput.required = false;
+      loginBtn.style.display = "none";
+      webauthLaunchBtn.disabled = true;
+      webauthWaiting.style.display = "block";
+    } else {
+      await checkServerCapabilities();
+    }
+    showScreen(loginScreen);
+  };
+
+  if (response && (response.server || response.username)) {
+    await populateFields(response.server, response.username);
+  } else {
+    const data = await chrome.storage.local.get(["server", "username"]);
+    await populateFields(data.server, data.username);
+  }
+}
 
 // Start the popup
 init();

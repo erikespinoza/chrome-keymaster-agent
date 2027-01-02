@@ -1,6 +1,6 @@
 # ChangeLog
 
-## Unreleased — Security Hardening
+## 1.0.1
 
 - **Permissions (`manifest.json`, `popup.js`, `background.js`)**:
   - Replaced `host_permissions: ["<all_urls>"]` with `optional_host_permissions: ["https://*/*"]` and added runtime `chrome.permissions.request()` checks in user-gesture handlers.
@@ -52,6 +52,20 @@
   - Removed unused `CONFIGURE_SERVER` message handler in `background.js` and dead `GET_STATUS` call on countdown expiry in `popup.js`.
   - Cleared `passwordInput.value` on successful password-only login transition.
   - Opened permission requests and direct WebAuthn/YubiKey flows in a standalone popup window (`popup.html?window=1`) so the toolbar popup does not auto-close on focus loss.
+
+- **Race Conditions, Security Hardening & UX Fixes (`shared.js`, `manifest.json`, `background.js`, `popup.js`, `popup.html`, `popup.css`, `README.md`)**:
+  - Extracted shared helpers (`DEBUG`, `debugLog`, `normalizeServerUrl`, `buildEndpointUrl`, `validateUsername`, `getOriginPattern`, `fetchWithTimeout`) into ES module `shared.js` and enabled `"type": "module"` for the MV3 service worker and popup script.
+  - Coalesced concurrent `cookies.onChanged` events synchronously (preventing dropped 2FA cookie updates) and added per-flow `flowId` checks so cancelled, timed-out, or logged-out Webauth flows cannot persist certificates or close tabs.
+  - Tightened `auth_cookie` matching and `LOGOUT` removal to strictly host-only, `Path: "/"`, `Secure`, `HttpOnly` cookies matching Keymaster's server implementation (plus `cookieStoreId` matching during Webauth and `partitionKey`-aware cleanup on Disconnect).
+  - Serialized `getOrCreateKeyPair()` to prevent concurrent IndexedDB key overwrites and added `onblocked`/`onabort`/`onerror` handlers on IndexedDB operations.
+  - Completed OpenSSH `PROTOCOL.certkeys` validation (`critical_options`, `extensions`, `reserved`, non-empty `signature_key`/`signature`, 32-byte Ed25519 key length, newline rejection, `!buf.hasMore()`).
+  - Hardened external SSH agent handling with message size bounds (256 KiB), trailing-byte checks, and disconnect-safe `port.postMessage()`.
+  - Anchored `declarativeNetRequest` `urlFilter` rules with leading `|` and made rule lifecycle session-scoped (restored only on `onInstalled`/`onStartup` when a valid cert or pending auth exists; cleared on Disconnect/expiry; alarm cadence preserved across wake-ups).
+  - Fixed `PROBE_WEBAUTH` to accept `405 Method Not Allowed` (matching Keymaster's `ShowAuthTokenHandler` on `HEAD`) and reject `404`/`5xx`.
+  - Added first-time **Grant Server Access & Continue** permission gate before capability probing, **Cancel** button during pending Webauth, **Retry Security Key** button on WebAuthn failure, `AbortController` cancellation, and `extensions.appid` / `transports` preservation.
+  - Stored short-lived `pendingMfa` metadata (no password) in `chrome.storage.session` so direct U2F/WebAuthn handoff to `popup.html?window=1` resumes without re-entering credentials.
+  - Added request sequencing for capability probes, locked identity inputs during active MFA/U2F/Webauth, preserved `metaUsername` during Renew permission re-grants, fixed `resetFormToLoginState()` swallowing error banners, re-probed server capabilities on Disconnect/Renew failure, cleared passwords on disabled-U2F MFA errors, and updated the countdown ring to use actual `validBefore - validAfter`.
+  - Replaced `eyeIcon.innerHTML` toggling with static SVG elements and fixed `.status-msg` initial visibility CSS.
 
 ## 1.0.0
 

@@ -219,6 +219,11 @@ label {
   border-color: var(--border-hover);
 }
 
+.input-container input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .input-container input:focus {
   outline: none;
   border-color: var(--primary);
@@ -254,10 +259,13 @@ label {
   animation: slideIn 0.3s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.status-msg.error {
+.status-msg.visible {
   display: flex;
   align-items: flex-start;
   gap: 8px;
+}
+
+.status-msg.error {
   background-color: rgba(239, 68, 68, 0.1);
   border: 1px solid rgba(239, 68, 68, 0.2);
   color: #fca5a5;
@@ -296,6 +304,11 @@ label {
   transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
   position: relative;
   overflow: hidden;
+}
+
+.btn:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
 }
 
 .btn-primary {

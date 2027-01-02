@@ -68,7 +68,7 @@
                   <circle cx="12" cy="7" r="4"/>
                 </svg>
               </span>
-              <input type="text" id="username-input" placeholder="e.g. username" required>
+              <input type="text" id="username-input" placeholder="e.g. username" autocomplete="username" required>
             </div>
           </div>
 
@@ -83,12 +83,16 @@
                     <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
                   </svg>
                 </span>
-                <input type="password" id="password-input" placeholder="••••••••" required>
-                <button type="button" id="toggle-password-btn" class="toggle-password">
-                  <!-- Eye Icon -->
-                  <svg id="eye-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <input type="password" id="password-input" placeholder="••••••••" autocomplete="current-password" required>
+                <button type="button" id="toggle-password-btn" class="toggle-password" aria-label="Toggle password visibility">
+                  <!-- Eye Icons -->
+                  <svg id="eye-icon-show" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
                     <circle cx="12" cy="12" r="3"/>
+                  </svg>
+                  <svg id="eye-icon-hide" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display: none;">
+                    <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/>
+                    <line x1="1" y1="1" x2="23" y2="23"/>
                   </svg>
                 </button>
               </div>
@@ -106,6 +110,16 @@
             </div>
           </div>
 
+          <!-- Permission grant gate (displayed when host permission for origin is not yet granted) -->
+          <div id="permission-container" style="display: none; text-align: center; padding: 10px 0;">
+            <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 14px; line-height: 1.45;">
+              Grant access to this Keymaster server origin so the extension can detect its login method and connect securely.
+            </p>
+            <button type="button" id="grant-permission-btn" class="btn btn-primary">
+              <span>Grant Server Access &amp; Continue</span>
+            </button>
+          </div>
+
           <!-- Webauth CLI login container (conditionally displayed via js probe) -->
           <div id="webauth-container" style="display: none; text-align: center; padding: 10px 0;">
             <p style="font-size: 13.5px; color: var(--text-secondary); margin-bottom: 16px; line-height: 1.45;">
@@ -113,7 +127,7 @@
             </p>
             <button type="button" id="webauth-launch-btn" class="btn btn-primary" style="margin-bottom: 8px;">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2 2V8a2 2 0 0 1 2-2h6"/>
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
                 <polyline points="15 3 21 3 21 9"/>
                 <line x1="10" y1="14" x2="21" y2="3"/>
               </svg>
@@ -121,7 +135,10 @@
             </button>
             <div id="webauth-waiting" class="webauth-waiting" style="display: none; margin-top: 16px;">
               <div class="spinner" style="width: 24px; height: 24px; margin: 0 auto 8px auto; border-top-color: var(--accent);"></div>
-              <span style="font-size: 12.5px; color: var(--text-muted);">Waiting for browser authentication...</span>
+              <span style="display: block; font-size: 12.5px; color: var(--text-muted);">Waiting for browser authentication...</span>
+              <button type="button" id="webauth-cancel-btn" class="btn btn-secondary" style="margin-top: 10px; width: auto; font-size: 12px; padding: 6px 14px;">
+                Cancel
+              </button>
             </div>
           </div>
 
@@ -146,18 +163,21 @@
 
           <!-- U2F Prompt (conditionally displayed) -->
           <div id="u2f-container" style="display: none; text-align: center; padding: 12px 0;">
-            <div class="u2f-pulse-icon">
+            <div id="u2f-pulse-icon" class="u2f-pulse-icon">
               <div class="u2f-ring"></div>
               <svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="position: relative; z-index: 2;">
                 <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>
               </svg>
             </div>
-            <p style="margin-top: 14px; font-size: 13px; color: var(--text-secondary);">
+            <p id="u2f-prompt-text" style="margin-top: 14px; font-size: 13px; color: var(--text-secondary);">
               Please tap your hardware security key.
             </p>
-            <p style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">
+            <p id="u2f-sub-text" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">
               Waiting for browser prompt...
             </p>
+            <button type="button" id="retry-u2f-btn" class="btn btn-primary" style="display: none; margin-top: 12px;">
+              Retry Security Key
+            </button>
             <button type="button" id="switch-to-totp-btn" class="btn btn-secondary" style="margin-top: 16px; width: auto; font-size: 12px; padding: 6px 12px; display: none;">
               Use Authenticator Code
             </button>
@@ -231,6 +251,6 @@
     </main>
   </div>
 
-  <script src="popup.js"></script>
+  <script type="module" src="popup.js"></script>
 </body>
 </html>
